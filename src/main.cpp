@@ -738,7 +738,8 @@ void loop()
     const uint32_t sig = aircraftManager.RenderSignature()
                        ^ (panelOpen ? 0x9E3779B9u : 0u)
                        ^ (pressFeedback ? (0x517CC1B7u ^ static_cast<uint32_t>(g_pressedToolbarSlot + 1)) : 0u);
-    const bool due = aircraftManager.IsAnimatedView() || g_uiEvent || panelOpen || pressFeedback ||
+    const bool due = (aircraftManager.IsAnimatedView() && (nowMs - lastDrawMs) >= 50) ||
+                     g_uiEvent || panelOpen || pressFeedback ||
                      sig != lastSig || (nowMs - lastDrawMs) >= 250;
     g_uiEvent = false;
     if (!due) {

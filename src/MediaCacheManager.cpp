@@ -4,6 +4,19 @@
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 
+// Decode both baseline and progressive JPEGs (Planespotters uses progressive _280.jpg)
+// with all temporary decoder allocations routed to PSRAM.
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#define STBI_NO_FAILURE_STRINGS
+#define STBI_MALLOC(sz)        heap_caps_malloc((sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_REALLOC(p, newsz) heap_caps_realloc((p), (newsz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define STBI_FREE(p)           heap_caps_free((p))
+#include "stb_image.h"
+
 namespace {
 
 // Stream sink that collects an HTTP body straight into PSRAM. Using
@@ -68,7 +81,7 @@ bool MediaCacheManager::DownloadBytesToPsram(const String& url, uint8_t*& outBuf
     http.useHTTP10(true); // no chunked encoding
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     if (!http.begin(url)) return false;
-    http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0");
+    http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
 
     const uint32_t t0 = millis();
     int code = http.GET();
@@ -265,7 +278,7 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
         HTTPClient http;
         http.setTimeout(4000);
         if (!http.begin(url)) return false;
-        http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0");
+        http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
         int code = http.GET();
         if (code != HTTP_CODE_OK && code != HTTP_CODE_NOT_FOUND) {
             Serial.printf("[MEDIA] planespotters %s -> HTTP %d\n", url.c_str(), code);
@@ -292,6 +305,29 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
         tryQueryApi("https://api.planespotters.net/pub/photos/reg/" + reg);
     }
 
+    // Fallback to airport-data.com when Planespotters has no photo for this airframe
+    if (thumbUrl.isEmpty()) {
+        HTTPClient http;
+        http.setTimeout(3500);
+        String adUrl = "https://airport-data.com/api/ac_thumb.json?m=" + icao24 + "&n=1";
+        if (http.begin(adUrl)) {
+            http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
+            int code = http.GET();
+            if (code == HTTP_CODE_OK) {
+                String payload = http.getString();
+                JsonDocument doc;
+                if (!deserializeJson(doc, payload)) {
+                    JsonArray data = doc["data"];
+                    if (!data.isNull() && data.size() > 0) {
+                        thumbUrl = data[0]["image"] | "";
+                        photographer = data[0]["photographer"] | "";
+                    }
+                }
+            }
+            http.end();
+        }
+    }
+
     if (thumbUrl.isEmpty()) {
         // Reachable but no photo => don't retry this session; unreachable => retry with backoff
         RecordPhotoFailure(icao24, apiReachable);
@@ -306,34 +342,13 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
         return;
     }
 
-    int srcW = 420, srcH = 280;
-    GetJpegDimensions(jpgBytes, jpgLen, srcW, srcH);
-    if (srcW <= 0) srcW = 420;
-    if (srcH <= 0) srcH = 280;
-
-    LGFX_Sprite decodeSpr;
-    decodeSpr.setColorDepth(16);
-    decodeSpr.setPsram(true);
-    if (!decodeSpr.createSprite(PHOTO_CACHE_W, PHOTO_CACHE_H)) {
-        heap_caps_free(jpgBytes);
-        RecordPhotoFailure(icao24, false);
-        return;
-    }
-
-    decodeSpr.fillScreen(lgfx::color888(16, 22, 34));
-    float coverScale = max((float)PHOTO_CACHE_W / srcW, (float)PHOTO_CACHE_H / srcH);
-    bool decoded = decodeSpr.drawJpg(
-        jpgBytes, jpgLen,
-        PHOTO_CACHE_W / 2, PHOTO_CACHE_H / 2,
-        PHOTO_CACHE_W, PHOTO_CACHE_H,
-        0, 0,
-        coverScale, coverScale,
-        datum_t::middle_center);
+    int decW = 0, decH = 0, comp = 0;
+    uint8_t* rgb = stbi_load_from_memory(jpgBytes, static_cast<int>(jpgLen), &decW, &decH, &comp, 3);
     heap_caps_free(jpgBytes);
 
-    if (!decoded) {
+    if (!rgb || decW <= 0 || decH <= 0) {
+        if (rgb) stbi_image_free(rgb);
         Serial.printf("[MEDIA] JPEG decode failed for %s\n", icao24.c_str());
-        decodeSpr.deleteSprite();
         RecordPhotoFailure(icao24, false);
         return;
     }
@@ -341,12 +356,34 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
     const size_t pixelBytes = PHOTO_CACHE_W * PHOTO_CACHE_H * sizeof(uint16_t);
     uint16_t* buf565 = static_cast<uint16_t*>(heap_caps_malloc(pixelBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!buf565) {
-        decodeSpr.deleteSprite();
+        stbi_image_free(rgb);
         RecordPhotoFailure(icao24, false);
         return;
     }
-    memcpy(buf565, decodeSpr.getBuffer(), pixelBytes);
-    decodeSpr.deleteSprite();
+
+    // Center-crop & scale-cover RGB888 -> byte-swapped RGB565 (LGFX_Sprite native 16-bit buffer format)
+    const float coverScale = max((float)PHOTO_CACHE_W / decW, (float)PHOTO_CACHE_H / decH);
+    const float srcVisW = PHOTO_CACHE_W / coverScale;
+    const float srcVisH = PHOTO_CACHE_H / coverScale;
+    const float srcX0 = (decW - srcVisW) * 0.5f;
+    const float srcY0 = (decH - srcVisH) * 0.5f;
+
+    for (int dy = 0; dy < PHOTO_CACHE_H; ++dy) {
+        int sy = static_cast<int>(srcY0 + (dy + 0.5f) / coverScale);
+        if (sy < 0) sy = 0;
+        if (sy >= decH) sy = decH - 1;
+        const uint8_t* srcRow = rgb + (sy * decW) * 3;
+        uint16_t* dstRow = buf565 + dy * PHOTO_CACHE_W;
+        for (int dx = 0; dx < PHOTO_CACHE_W; ++dx) {
+            int sx = static_cast<int>(srcX0 + (dx + 0.5f) / coverScale);
+            if (sx < 0) sx = 0;
+            if (sx >= decW) sx = decW - 1;
+            const uint8_t* p = srcRow + sx * 3;
+            uint16_t c = static_cast<uint16_t>(((p[0] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[2] >> 3));
+            dstRow[dx] = __builtin_bswap16(c);
+        }
+    }
+    stbi_image_free(rgb);
 
     Lock();
     EvictOldestPhotoIfNeeded();
@@ -398,7 +435,7 @@ void MediaCacheManager::FetchCarrierLogoNow(const String& iata)
         float fitScale = min((float)(LOGO_CACHE_W - 12) / srcW, (float)(LOGO_CACHE_H - 8) / srcH);
         bool decoded = decodeSpr.drawPng(
             pngBytes, pngLen,
-            LOGO_CACHE_W / 2, LOGO_CACHE_H / 2,
+            0, 0,
             LOGO_CACHE_W, LOGO_CACHE_H,
             0, 0,
             fitScale, fitScale,

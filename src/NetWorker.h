@@ -77,7 +77,7 @@ public:
         if (task) return;
         mutex = xSemaphoreCreateMutex();
         // Core 0 hosts WiFi/LwIP; the Arduino loop (UI) runs on core 1.
-        xTaskCreatePinnedToCore(TaskEntry, "net-worker", 24576, this, 1, &task, 0);
+        xTaskCreatePinnedToCore(TaskEntry, "net-worker", 16384, this, 1, &task, 0);
     }
 
     // Returns false if a job with the same key is already queued/running.
