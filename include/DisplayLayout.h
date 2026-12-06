@@ -5,7 +5,7 @@ constexpr int DISPLAY_WIDTH = 800;
 constexpr int DISPLAY_HEIGHT = 480;
 constexpr int RADAR_X = 8;
 constexpr int RADAR_Y = 8;
-constexpr int RADAR_SIZE = 432;
+constexpr int RADAR_SIZE = 416;
 #else
 constexpr int DISPLAY_WIDTH = 240;
 constexpr int DISPLAY_HEIGHT = 240;

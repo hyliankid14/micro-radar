@@ -3,11 +3,16 @@
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
+#include <atomic>
 
-// Decode both baseline and progressive JPEGs (Planespotters uses progressive _280.jpg)
-// with all temporary decoder allocations routed to PSRAM.
+// Decode baseline/progressive JPEGs and PNGs with temporary decoder allocations routed to PSRAM.
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_JPEG
+#define STBI_NO_BMP
+#define STBI_NO_TGA
+#define STBI_NO_GIF
+#define STBI_NO_PSD
+#define STBI_NO_PIC
+#define STBI_NO_PNM
 #define STBI_NO_STDIO
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
@@ -64,6 +69,9 @@ MediaCacheManager::~MediaCacheManager()
     for (auto& [k, v] : photoCache) {
         if (v.pixels565) heap_caps_free(v.pixels565);
     }
+    for (auto& [k, v] : typePhotoCache) {
+        if (v.pixels565) heap_caps_free(v.pixels565);
+    }
     for (auto& [k, v] : logoCache) {
         if (v.pixels565) heap_caps_free(v.pixels565);
     }
@@ -76,7 +84,8 @@ bool MediaCacheManager::DownloadBytesToPsram(const String& url, uint8_t*& outBuf
     if (WiFi.status() != WL_CONNECTED) return false;
 
     HTTPClient http;
-    http.setTimeout(4500);
+    http.setConnectTimeout(3500);
+    http.setTimeout(7000);
     http.setReuse(false);
     http.useHTTP10(true); // no chunked encoding
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -185,6 +194,24 @@ void MediaCacheManager::EvictOldestPhotoIfNeeded()
     }
 }
 
+void MediaCacheManager::EvictOldestTypePhotoIfNeeded()
+{
+    // Caller holds the lock
+    size_t valid = 0;
+    for (auto& kv : typePhotoCache) if (kv.second.pixels565) ++valid;
+    if (valid < MAX_CACHED_TYPE_PHOTOS) return;
+
+    auto oldest = typePhotoCache.end();
+    for (auto it = typePhotoCache.begin(); it != typePhotoCache.end(); ++it) {
+        if (!it->second.pixels565) continue;
+        if (oldest == typePhotoCache.end() || it->second.lastUsedMs < oldest->second.lastUsedMs) oldest = it;
+    }
+    if (oldest != typePhotoCache.end()) {
+        heap_caps_free(oldest->second.pixels565);
+        typePhotoCache.erase(oldest);
+    }
+}
+
 void MediaCacheManager::EvictOldestLogoIfNeeded()
 {
     // Caller holds the lock
@@ -203,13 +230,26 @@ void MediaCacheManager::EvictOldestLogoIfNeeded()
     }
 }
 
-void MediaCacheManager::RecordPhotoFailure(const String& key, bool permanent)
+void MediaCacheManager::RecordPhotoFailure(const String& key, bool permanent, bool hadReg)
 {
     Lock();
     CachedPhoto& e = photoCache[key];
     e.valid = false;
+    e.triedWithReg = e.triedWithReg || hadReg;
     e.failCount = permanent ? MAX_TRIES : static_cast<uint8_t>(e.failCount + 1);
     e.retryAtMs = millis() + 30000UL * e.failCount;
+    e.lastUsedMs = millis();
+    Unlock();
+}
+
+void MediaCacheManager::RecordTypePhotoFailure(const String& key, bool permanent)
+{
+    Lock();
+    CachedPhoto& e = typePhotoCache[key];
+    e.valid = false;
+    e.isRepresentative = true;
+    e.failCount = permanent ? MAX_TRIES : static_cast<uint8_t>(e.failCount + 1);
+    e.retryAtMs = millis() + 60000UL * e.failCount;
     e.lastUsedMs = millis();
     Unlock();
 }
@@ -225,15 +265,53 @@ void MediaCacheManager::RecordLogoFailure(const String& key, bool permanent)
     Unlock();
 }
 
-void MediaCacheManager::RequestAircraftPhoto(const String& icao24, const String& reg, int prio)
+void MediaCacheManager::RequestAircraftPhoto(const String& icao24, const String& reg, int prio, const String& typeCode, const String& typeFullName)
 {
     if (!mediaEnabled || !worker || icao24.isEmpty()) return;
     String key = icao24;
     key.toLowerCase();
+    String regCopy = reg;
+    regCopy.trim();
+    String typeCopy = typeCode;
+    typeCopy.toUpperCase();
 
     Lock();
     auto it = photoCache.find(key);
     if (it != photoCache.end()) {
+        it->second.lastUsedMs = millis();
+        if (it->second.valid) {
+            Unlock();
+            return;
+        }
+        // If we previously failed without a registration and now have one, retry immediately
+        if (!regCopy.isEmpty() && !it->second.triedWithReg) {
+            it->second.failCount = 0;
+            it->second.retryAtMs = 0;
+        } else if (it->second.failCount >= MAX_TRIES || millis() < it->second.retryAtMs) {
+            Unlock();
+            if (!typeCopy.isEmpty() && !typeFullName.isEmpty()) {
+                RequestTypePhoto(typeCopy, typeFullName, prio);
+            }
+            return;
+        }
+    }
+    Unlock();
+
+    String nameCopy = typeFullName;
+    worker->Submit("photo:" + key, [this, key, regCopy, typeCopy, nameCopy]() {
+        FetchAircraftPhotoNow(key, regCopy, typeCopy, nameCopy);
+    }, prio);
+}
+
+void MediaCacheManager::RequestTypePhoto(const String& typeCode, const String& typeFullName, int prio)
+{
+    if (!mediaEnabled || !worker || typeCode.isEmpty() || typeFullName.isEmpty() || typeFullName == "Type unknown") return;
+    String key = typeCode;
+    key.toUpperCase();
+
+    Lock();
+    auto it = typePhotoCache.find(key);
+    if (it != typePhotoCache.end()) {
         it->second.lastUsedMs = millis();
         if (it->second.valid || it->second.failCount >= MAX_TRIES || millis() < it->second.retryAtMs) {
             Unlock();
@@ -242,8 +320,10 @@ void MediaCacheManager::RequestAircraftPhoto(const String& icao24, const String&
     }
     Unlock();
 
-    String regCopy = reg;
-    worker->Submit("photo:" + key, [this, key, regCopy]() { FetchAircraftPhotoNow(key, regCopy); }, prio);
+    String nameCopy = typeFullName;
+    worker->Submit("typephoto:" + key, [this, key, nameCopy]() {
+        FetchTypePhotoNow(key, nameCopy);
+    }, prio);
 }
 
 void MediaCacheManager::RequestCarrierLogo(const String& iata, int prio)
@@ -266,26 +346,182 @@ void MediaCacheManager::RequestCarrierLogo(const String& iata, int prio)
     worker->Submit("logo:" + key, [this, key]() { FetchCarrierLogoNow(key); }, prio);
 }
 
-void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String& reg)
+static std::atomic<unsigned long> s_planespottersCooldownUntilMs{0};
+
+static String UrlEncodeTitle(const String& title)
+{
+    String out;
+    out.reserve(title.length() + 16);
+    for (size_t i = 0; i < title.length(); ++i) {
+        char c = title.charAt(i);
+        if (isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += c;
+        } else if (c == ' ') {
+            out += "%20";
+        } else {
+            char hex[4];
+            snprintf(hex, sizeof(hex), "%%%02X", static_cast<unsigned char>(c));
+            out += hex;
+        }
+    }
+    return out;
+}
+
+static uint16_t* DecodeAndScalePhoto565(const uint8_t* imgBytes, size_t imgLen, int targetW, int targetH)
+{
+    int decW = 0, decH = 0, comp = 0;
+    uint8_t* rgb = stbi_load_from_memory(imgBytes, static_cast<int>(imgLen), &decW, &decH, &comp, 3);
+    if (!rgb || decW <= 0 || decH <= 0) {
+        if (rgb) stbi_image_free(rgb);
+        return nullptr;
+    }
+
+    const size_t pixelBytes = static_cast<size_t>(targetW) * targetH * sizeof(uint16_t);
+    uint16_t* buf565 = static_cast<uint16_t*>(heap_caps_malloc(pixelBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf565) {
+        stbi_image_free(rgb);
+        return nullptr;
+    }
+
+    const float coverScale = max((float)targetW / decW, (float)targetH / decH);
+    const float srcVisW = targetW / coverScale;
+    const float srcVisH = targetH / coverScale;
+    const float srcX0 = (decW - srcVisW) * 0.5f;
+    const float srcY0 = (decH - srcVisH) * 0.5f;
+
+    for (int dy = 0; dy < targetH; ++dy) {
+        int sy = static_cast<int>(srcY0 + (dy + 0.5f) / coverScale);
+        if (sy < 0) sy = 0;
+        if (sy >= decH) sy = decH - 1;
+        const uint8_t* srcRow = rgb + (sy * decW) * 3;
+        uint16_t* dstRow = buf565 + dy * targetW;
+        for (int dx = 0; dx < targetW; ++dx) {
+            int sx = static_cast<int>(srcX0 + (dx + 0.5f) / coverScale);
+            if (sx < 0) sx = 0;
+            if (sx >= decW) sx = decW - 1;
+            const uint8_t* p = srcRow + sx * 3;
+            uint16_t c = static_cast<uint16_t>(((p[0] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[2] >> 3));
+            dstRow[dx] = __builtin_bswap16(c);
+        }
+    }
+    stbi_image_free(rgb);
+    return buf565;
+}
+
+void MediaCacheManager::FetchTypePhotoNow(const String& typeCode, const String& typeFullName)
+{
+    if (WiFi.status() != WL_CONNECTED || typeCode.isEmpty() || typeFullName.isEmpty()) return;
+
+    Lock();
+    auto existing = typePhotoCache.find(typeCode);
+    if (existing != typePhotoCache.end() && existing->second.valid && existing->second.pixels565) {
+        Unlock();
+        return;
+    }
+    Unlock();
+
+    HTTPClient http;
+    http.setConnectTimeout(3500);
+    http.setTimeout(5000);
+    String apiUrl = "https://en.wikipedia.org/w/api.php?action=query&titles=" +
+                    UrlEncodeTitle(typeFullName) +
+                    "&prop=pageimages&pithumbsize=420&format=json&redirects=1";
+    if (!http.begin(apiUrl)) {
+        RecordTypePhotoFailure(typeCode, false);
+        return;
+    }
+    http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) {
+        http.end();
+        RecordTypePhotoFailure(typeCode, false);
+        return;
+    }
+    String payload = http.getString();
+    http.end();
+
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) {
+        RecordTypePhotoFailure(typeCode, false);
+        return;
+    }
+
+    String thumbUrl;
+    JsonObject pages = doc["query"]["pages"];
+    for (JsonPair kv : pages) {
+        JsonVariant src = kv.value()["thumbnail"]["source"];
+        if (src.is<const char*>()) {
+            thumbUrl = src.as<const char*>();
+            if (!thumbUrl.isEmpty()) break;
+        }
+    }
+
+    if (thumbUrl.isEmpty()) {
+        RecordTypePhotoFailure(typeCode, true);
+        Serial.printf("[MEDIA] no representative type photo for %s (%s)\n", typeCode.c_str(), typeFullName.c_str());
+        return;
+    }
+
+    uint8_t* imgBytes = nullptr;
+    size_t imgLen = 0;
+    if (!DownloadBytesToPsram(thumbUrl, imgBytes, imgLen, 300000)) {
+        RecordTypePhotoFailure(typeCode, false);
+        return;
+    }
+
+    uint16_t* buf565 = DecodeAndScalePhoto565(imgBytes, imgLen, PHOTO_CACHE_W, PHOTO_CACHE_H);
+    heap_caps_free(imgBytes);
+    if (!buf565) {
+        RecordTypePhotoFailure(typeCode, false);
+        return;
+    }
+
+    Lock();
+    EvictOldestTypePhotoIfNeeded();
+    CachedPhoto& e = typePhotoCache[typeCode];
+    if (e.pixels565) heap_caps_free(e.pixels565);
+    e.valid = true;
+    e.isRepresentative = true;
+    e.pixels565 = buf565;
+    e.photographer = "Type photo";
+    e.failCount = 0;
+    e.lastUsedMs = millis();
+    version = version + 1;
+    Unlock();
+
+    Serial.printf("[MEDIA] cached representative type photo for %s (%s)\n", typeCode.c_str(), typeFullName.c_str());
+}
+
+void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String& reg, const String& typeCode, const String& typeFullName)
 {
     if (WiFi.status() != WL_CONNECTED) return; // try again later without penalty
 
     String thumbUrl;
     String photographer;
-    bool apiReachable = false;
+    bool psAttempted = false;
+    bool psReachable = false;
+    bool adReachable = false;
 
-    auto tryQueryApi = [&](const String& url) -> bool {
+    auto tryPlanespotters = [&](const String& url) -> bool {
+        psAttempted = true;
         HTTPClient http;
-        http.setTimeout(4000);
+        http.setConnectTimeout(3500);
+        http.setTimeout(5000);
         if (!http.begin(url)) return false;
         http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
         int code = http.GET();
+        if (code == 429) {
+            s_planespottersCooldownUntilMs.store(millis() + 60000UL);
+            Serial.println("[MEDIA] planespotters HTTP 429; cooling down 60s");
+            http.end();
+            return false;
+        }
         if (code != HTTP_CODE_OK && code != HTTP_CODE_NOT_FOUND) {
             Serial.printf("[MEDIA] planespotters %s -> HTTP %d\n", url.c_str(), code);
             http.end();
             return false;
         }
-        apiReachable = true;
+        psReachable = true;
         if (code != HTTP_CODE_OK) { http.end(); return false; }
         String payload = http.getString();
         http.end();
@@ -301,95 +537,80 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
         return !thumbUrl.isEmpty();
     };
 
-    if (!tryQueryApi("https://api.planespotters.net/pub/photos/hex/" + icao24) && !reg.isEmpty()) {
-        tryQueryApi("https://api.planespotters.net/pub/photos/reg/" + reg);
+    if ((long)(millis() - s_planespottersCooldownUntilMs.load()) >= 0) {
+        if (!tryPlanespotters("https://api.planespotters.net/pub/photos/hex/" + icao24) && !reg.isEmpty()) {
+            tryPlanespotters("https://api.planespotters.net/pub/photos/reg/" + reg);
+        }
     }
 
-    // Fallback to airport-data.com when Planespotters has no photo for this airframe
-    if (thumbUrl.isEmpty()) {
+    auto tryAirportData = [&](const String& adUrl) -> bool {
         HTTPClient http;
-        http.setTimeout(3500);
-        String adUrl = "https://airport-data.com/api/ac_thumb.json?m=" + icao24 + "&n=1";
-        if (http.begin(adUrl)) {
-            http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
-            int code = http.GET();
-            if (code == HTTP_CODE_OK) {
-                String payload = http.getString();
-                JsonDocument doc;
-                if (!deserializeJson(doc, payload)) {
-                    JsonArray data = doc["data"];
-                    if (!data.isNull() && data.size() > 0) {
-                        thumbUrl = data[0]["image"] | "";
-                        photographer = data[0]["photographer"] | "";
-                    }
+        http.setConnectTimeout(3500);
+        http.setTimeout(5000);
+        if (!http.begin(adUrl)) return false;
+        http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
+        int code = http.GET();
+        if (code == HTTP_CODE_OK || code == HTTP_CODE_NOT_FOUND) {
+            adReachable = true;
+        }
+        if (code == HTTP_CODE_OK) {
+            String payload = http.getString();
+            http.end();
+            JsonDocument doc;
+            if (!deserializeJson(doc, payload)) {
+                JsonArray data = doc["data"];
+                if (!data.isNull() && data.size() > 0) {
+                    thumbUrl = data[0]["image"] | "";
+                    photographer = data[0]["photographer"] | "";
+                    return !thumbUrl.isEmpty();
                 }
             }
-            http.end();
+            return false;
+        }
+        http.end();
+        return false;
+    };
+
+    // Fallback to airport-data.com (by hex, then by registration)
+    if (thumbUrl.isEmpty()) {
+        if (!tryAirportData("https://airport-data.com/api/ac_thumb.json?m=" + icao24 + "&n=1") && !reg.isEmpty()) {
+            tryAirportData("https://airport-data.com/api/ac_thumb.json?r=" + UrlEncodeTitle(reg) + "&n=1");
         }
     }
 
     if (thumbUrl.isEmpty()) {
-        // Reachable but no photo => don't retry this session; unreachable => retry with backoff
-        RecordPhotoFailure(icao24, apiReachable);
-        Serial.printf("[MEDIA] no photo for %s (%s)\n", icao24.c_str(), apiReachable ? "none exists" : "api unreachable");
+        const bool allReachable = (!psAttempted || psReachable) && adReachable;
+        RecordPhotoFailure(icao24, allReachable, !reg.isEmpty());
+        Serial.printf("[MEDIA] no exact photo for %s (%s)\n", icao24.c_str(), allReachable ? "none exists" : "api unreachable");
+        if (!typeCode.isEmpty() && !typeFullName.isEmpty() && typeFullName != "Type unknown") {
+            FetchTypePhotoNow(typeCode, typeFullName);
+        }
         return;
     }
 
     uint8_t* jpgBytes = nullptr;
     size_t jpgLen = 0;
-    if (!DownloadBytesToPsram(thumbUrl, jpgBytes, jpgLen, 160000)) {
-        RecordPhotoFailure(icao24, false);
+    if (!DownloadBytesToPsram(thumbUrl, jpgBytes, jpgLen, 300000)) {
+        RecordPhotoFailure(icao24, false, !reg.isEmpty());
         return;
     }
 
-    int decW = 0, decH = 0, comp = 0;
-    uint8_t* rgb = stbi_load_from_memory(jpgBytes, static_cast<int>(jpgLen), &decW, &decH, &comp, 3);
+    uint16_t* buf565 = DecodeAndScalePhoto565(jpgBytes, jpgLen, PHOTO_CACHE_W, PHOTO_CACHE_H);
     heap_caps_free(jpgBytes);
 
-    if (!rgb || decW <= 0 || decH <= 0) {
-        if (rgb) stbi_image_free(rgb);
-        Serial.printf("[MEDIA] JPEG decode failed for %s\n", icao24.c_str());
-        RecordPhotoFailure(icao24, false);
-        return;
-    }
-
-    const size_t pixelBytes = PHOTO_CACHE_W * PHOTO_CACHE_H * sizeof(uint16_t);
-    uint16_t* buf565 = static_cast<uint16_t*>(heap_caps_malloc(pixelBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!buf565) {
-        stbi_image_free(rgb);
-        RecordPhotoFailure(icao24, false);
+        Serial.printf("[MEDIA] Image decode failed for %s\n", icao24.c_str());
+        RecordPhotoFailure(icao24, false, !reg.isEmpty());
         return;
     }
-
-    // Center-crop & scale-cover RGB888 -> byte-swapped RGB565 (LGFX_Sprite native 16-bit buffer format)
-    const float coverScale = max((float)PHOTO_CACHE_W / decW, (float)PHOTO_CACHE_H / decH);
-    const float srcVisW = PHOTO_CACHE_W / coverScale;
-    const float srcVisH = PHOTO_CACHE_H / coverScale;
-    const float srcX0 = (decW - srcVisW) * 0.5f;
-    const float srcY0 = (decH - srcVisH) * 0.5f;
-
-    for (int dy = 0; dy < PHOTO_CACHE_H; ++dy) {
-        int sy = static_cast<int>(srcY0 + (dy + 0.5f) / coverScale);
-        if (sy < 0) sy = 0;
-        if (sy >= decH) sy = decH - 1;
-        const uint8_t* srcRow = rgb + (sy * decW) * 3;
-        uint16_t* dstRow = buf565 + dy * PHOTO_CACHE_W;
-        for (int dx = 0; dx < PHOTO_CACHE_W; ++dx) {
-            int sx = static_cast<int>(srcX0 + (dx + 0.5f) / coverScale);
-            if (sx < 0) sx = 0;
-            if (sx >= decW) sx = decW - 1;
-            const uint8_t* p = srcRow + sx * 3;
-            uint16_t c = static_cast<uint16_t>(((p[0] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[2] >> 3));
-            dstRow[dx] = __builtin_bswap16(c);
-        }
-    }
-    stbi_image_free(rgb);
 
     Lock();
     EvictOldestPhotoIfNeeded();
     CachedPhoto& e = photoCache[icao24];
     if (e.pixels565) heap_caps_free(e.pixels565);
     e.valid = true;
+    e.triedWithReg = !reg.isEmpty();
+    e.isRepresentative = false;
     e.pixels565 = buf565;
     e.photographer = photographer;
     e.failCount = 0;
@@ -486,6 +707,63 @@ bool MediaCacheManager::HasAircraftPhoto(const String& icao24) const
     return r;
 }
 
+static void BlitCachedPhoto(
+    LGFX_Sprite& dst,
+    int x, int y, int w, int h,
+    const MediaCacheManager::CachedPhoto& photo,
+    const String& reg,
+    const AircraftTypeInfo& typeInfo,
+    const ThemePalette& theme,
+    bool showAnnotations)
+{
+    dst.fillRoundRect(x, y, w, h, 6, theme.bgSecondary);
+
+    const int innerW = w - 4;
+    const int innerH = h - 4;
+    dst.setClipRect(x + 2, y + 2, innerW, innerH);
+
+    LGFX_Sprite srcSpr;
+    srcSpr.setColorDepth(16);
+    srcSpr.setBuffer(photo.pixels565, MediaCacheManager::PHOTO_CACHE_W, MediaCacheManager::PHOTO_CACHE_H, 16);
+
+    const float scale = max((float)innerW / MediaCacheManager::PHOTO_CACHE_W, (float)innerH / MediaCacheManager::PHOTO_CACHE_H);
+    srcSpr.pushRotateZoom(&dst, x + w / 2, y + h / 2, 0.0f, scale, scale);
+
+    if (showAnnotations) {
+        const int barH = 20;
+        dst.fillRect(x + 2, y + h - 2 - barH, innerW, barH, lgfx::color888(10, 14, 22));
+        SetUiFont(dst, FONT_XS);
+        dst.setTextSize(1);
+
+        String credit = "";
+        int creditW = 0;
+        if (!photo.photographer.isEmpty()) {
+            credit = photo.photographer;
+            if (credit.length() > 20) credit = credit.substring(0, 19) + "...";
+            creditW = static_cast<int>(dst.textWidth(credit)) + 10;
+        }
+
+        String leftLabel = !typeInfo.fullName.isEmpty() ? typeInfo.fullName : typeInfo.code;
+        if (!reg.isEmpty()) leftLabel += " · " + reg;
+        int maxLeftW = innerW - creditW - 12;
+        while (leftLabel.length() > 4 && dst.textWidth(leftLabel) > maxLeftW) {
+            leftLabel.remove(leftLabel.length() - 1);
+        }
+
+        const int textY = y + h - 2 - barH + (barH - dst.fontHeight()) / 2;
+        dst.setTextColor(lgfx::color888(232, 238, 246));
+        dst.drawString(leftLabel, x + 8, textY);
+
+        if (!credit.isEmpty()) {
+            dst.setTextColor(lgfx::color888(158, 172, 190));
+            dst.drawRightString(credit, x + w - 8, textY);
+        }
+    }
+
+    dst.clearClipRect();
+    dst.drawRoundRect(x, y, w, h, 6, theme.borderSecondary);
+}
+
 void MediaCacheManager::DrawAircraftVisual(
     LGFX_Sprite& dst,
     int x, int y, int w, int h,
@@ -498,7 +776,7 @@ void MediaCacheManager::DrawAircraftVisual(
     String key = icao24;
     key.toLowerCase();
 
-    RequestAircraftPhoto(key, reg);
+    RequestAircraftPhoto(key, reg, NetWorker::PRIO_VISIBLE, typeInfo.code, typeInfo.fullName);
 
     bool drewPhoto = false;
     Lock();
@@ -506,40 +784,16 @@ void MediaCacheManager::DrawAircraftVisual(
     if (mediaEnabled && it != photoCache.end() && it->second.valid && it->second.pixels565) {
         it->second.lastUsedMs = millis();
         drewPhoto = true;
-
-        dst.fillRoundRect(x, y, w, h, 6, theme.bgSecondary);
-
-        const int innerW = w - 4;
-        const int innerH = h - 4;
-        dst.setClipRect(x + 2, y + 2, innerW, innerH);
-
-        LGFX_Sprite srcSpr;
-        srcSpr.setColorDepth(16);
-        srcSpr.setBuffer(it->second.pixels565, PHOTO_CACHE_W, PHOTO_CACHE_H, 16);
-
-        const float scale = max((float)innerW / PHOTO_CACHE_W, (float)innerH / PHOTO_CACHE_H);
-        srcSpr.pushRotateZoom(&dst, x + w / 2, y + h / 2, 0.0f, scale, scale);
-
-        if (showAnnotations) {
-            const int barH = 16;
-            dst.fillRect(x + 2, y + h - 2 - barH, innerW, barH, lgfx::color888(10, 14, 22));
-            UseFont(dst, 1);
-            dst.setTextSize(1);
-            dst.setTextColor(lgfx::color888(230, 238, 250));
-            String leftLabel = !typeInfo.fullName.isEmpty() ? typeInfo.fullName : typeInfo.code;
-            if (!reg.isEmpty()) leftLabel += " (" + reg + ")";
-            dst.drawString(leftLabel, x + 6, y + h - barH + 2);
-
-            if (!it->second.photographer.isEmpty()) {
-                dst.setTextColor(lgfx::color888(165, 178, 198));
-                String credit = "Photo: " + it->second.photographer;
-                if (credit.length() > 22) credit = credit.substring(0, 21) + ".";
-                dst.drawRightString(credit, x + w - 6, y + h - barH + 2);
-            }
+        BlitCachedPhoto(dst, x, y, w, h, it->second, reg, typeInfo, theme, showAnnotations);
+    } else if (mediaEnabled && !typeInfo.code.isEmpty()) {
+        String tKey = typeInfo.code;
+        tKey.toUpperCase();
+        auto tIt = typePhotoCache.find(tKey);
+        if (tIt != typePhotoCache.end() && tIt->second.valid && tIt->second.pixels565) {
+            tIt->second.lastUsedMs = millis();
+            drewPhoto = true;
+            BlitCachedPhoto(dst, x, y, w, h, tIt->second, reg, typeInfo, theme, showAnnotations);
         }
-
-        dst.clearClipRect();
-        dst.drawRoundRect(x, y, w, h, 6, theme.borderPrimary);
     }
     Unlock();
     if (drewPhoto) return;
@@ -570,7 +824,7 @@ void MediaCacheManager::DrawCarrierBadge(
             it->second.lastUsedMs = millis();
             drew = true;
 
-            dst.fillRoundRect(x, y, w, h, 5, lgfx::color888(248, 248, 250));
+            dst.fillRoundRect(x, y, w, h, 5, lgfx::color888(246, 248, 250));
             dst.setClipRect(x + 2, y + 2, w - 4, h - 4);
 
             LGFX_Sprite srcSpr;
@@ -581,7 +835,7 @@ void MediaCacheManager::DrawCarrierBadge(
             srcSpr.pushRotateZoom(&dst, x + w / 2, y + h / 2, 0.0f, scale, scale);
 
             dst.clearClipRect();
-            dst.drawRoundRect(x, y, w, h, 5, theme.borderPrimary);
+            dst.drawRoundRect(x, y, w, h, 5, theme.borderSecondary);
         }
         Unlock();
         if (drew) return;

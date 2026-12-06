@@ -3,6 +3,7 @@
 #include <WiFi.h>
 #include <time.h>
 #include <algorithm>
+#include <atomic>
 #include "DisplayLayout.h"
 #include "DrawHelpers.h"
 
@@ -52,14 +53,58 @@ static int DrawWrappedText(LGFX_Sprite& buf, int x, int y, const String& text, i
     return y;
 }
 
-static String TruncateToWidth(LGFX_Sprite& buf, const String& text, int maxWidth)
+static String FormatCommaInt(long v)
 {
-    if (buf.textWidth(text) <= maxWidth) return text;
-    String s = text;
-    while (s.length() > 2 && buf.textWidth(s + "..") > maxWidth) {
-        s.remove(s.length() - 1);
+    String s = String(v);
+    if (v < 1000 && v > -1000) return s;
+    bool neg = v < 0;
+    if (neg) s = s.substring(1);
+    String out;
+    int cnt = 0;
+    for (int i = s.length() - 1; i >= 0; --i) {
+        if (cnt > 0 && cnt % 3 == 0) out = "," + out;
+        out = s[i] + out;
+        cnt++;
     }
-    return s + "..";
+    return neg ? ("-" + out) : out;
+}
+
+static String FormatAltCompact(float altMeters, AircraftManager::Units u, bool onGround)
+{
+    float conv = (u == AircraftManager::IMPERIAL) ? (altMeters * 3.28084f) : altMeters;
+    if (onGround || conv < 0.0f) conv = 0.0f;
+    if (u == AircraftManager::IMPERIAL) {
+        long ft = static_cast<long>(std::lround(conv / 25.0f) * 25.0f);
+        if (ft >= 18000) return "FL" + String(ft / 100);
+        return FormatCommaInt(ft) + " ft";
+    }
+    return FormatCommaInt(static_cast<long>(std::lround(conv))) + " m";
+}
+
+static String ShortAirlineName(const String& raw)
+{
+    if (raw == "Private / Unlisted") return "Private";
+    if (raw == "Private / US Registry") return "Private (US)";
+    if (raw == "Private / UK Registry") return "Private (UK)";
+    if (raw == "General Aviation") return "Private";
+    if (raw == "US Air Force" || raw == "United States Air Force") return "USAF";
+    if (raw == "Royal Air Force") return "RAF";
+    return raw;
+}
+
+static String FriendlyTypeName(const AircraftTypeInfo& t)
+{
+    if (t.fullName.isEmpty() || t.fullName == "Type unknown") return "Aircraft";
+    return t.fullName;
+}
+
+static uint32_t AltitudeBandColor(float altMeters, const ThemePalette& theme)
+{
+    float ft = altMeters * 3.28084f;
+    if (ft < 4000.0f)  return lgfx::color888(245, 185, 66);  // low / approach: warm amber
+    if (ft < 18000.0f) return lgfx::color888(76, 232, 132);  // climb / descent: emerald
+    if (ft < 32000.0f) return lgfx::color888(64, 224, 240);  // mid cruise: cyan
+    return theme.isLight ? lgfx::color888(40, 96, 200) : lgfx::color888(130, 178, 255); // high cruise: sky blue
 }
 
 void AircraftManager::Initialise()
@@ -82,7 +127,7 @@ void AircraftManager::ReloadRuntimeSettings()
     }
 
     const String unitsStr = configServer.GetStoredString("units");
-    units = (unitsStr == "imperial") ? IMPERIAL : METRIC;
+    units = (unitsStr == "metric") ? METRIC : IMPERIAL;
 
     const String renderText = configServer.GetStoredString("infotext");
     const String renderTris = configServer.GetStoredString("triangle");
@@ -90,6 +135,8 @@ void AircraftManager::ReloadRuntimeSettings()
     displayInfoText = renderText.isEmpty() || renderText == "true";
     displayTriangles = renderTris.isEmpty() || renderTris == "true";
     displayScanline = renderScan.isEmpty() || renderScan == "true";
+    const String altCol = configServer.GetStoredString("altitude-color");
+    altitudeColorEnabled = altCol.isEmpty() || altCol == "true";
 
     const String mediaStr = configServer.GetStoredString("media");
     mediaCache.SetMediaEnabled(mediaStr.isEmpty() || mediaStr == "true");
@@ -119,11 +166,15 @@ void AircraftManager::ReloadRuntimeSettings()
     dayBrightnessPct = brStr.isEmpty() ? 80 : constrain(brStr.toInt(), 5, 100);
     nightBrightnessPct = nbStr.isEmpty() ? 10 : constrain(nbStr.toInt(), 0, 100);
 
-    nightDimEnabled = (configServer.GetStoredString("night-dim") == "true");
+    const String nightDimStr = configServer.GetStoredString("night-dim");
+    nightDimEnabled = nightDimStr.isEmpty() || nightDimStr == "true";
     const String nsStr = configServer.GetStoredString("night-start");
     const String neStr = configServer.GetStoredString("night-end");
     nightStartHour = nsStr.isEmpty() ? 23 : constrain(nsStr.toInt(), 0, 23);
     nightEndHour = neStr.isEmpty() ? 7 : constrain(neStr.toInt(), 0, 23);
+
+    const String clk24Str = configServer.GetStoredString("clock-24h");
+    use24HourClock = clk24Str.isEmpty() || clk24Str == "true";
 
     pinnedQuery = configServer.GetStoredString("pinned-flight");
     pinnedQuery.trim();
@@ -214,6 +265,39 @@ void AircraftManager::SetPinnedFlightQuery(const String& query, bool persist)
     }
 }
 
+const AircraftManager::RareCatchEntry* AircraftManager::FindRareCatch(const String& icao) const
+{
+    if (icao.isEmpty()) return nullptr;
+    for (const auto& rc : stats.rareCatches) {
+        if (rc.icao24 == icao) return &rc;
+    }
+    return nullptr;
+}
+
+void AircraftManager::TogglePinFlight(const String& icao)
+{
+    if (icao.isEmpty()) return;
+    if (!pinnedIcao.isEmpty() && pinnedIcao == icao) {
+        SetPinnedFlightQuery("", true);
+    } else {
+        String q = icao;
+        auto it = trackedAircraft.find(icao);
+        if (it != trackedAircraft.end()) {
+            String cs = it->second.state.callsign;
+            cs.trim();
+            if (!cs.isEmpty()) q = cs;
+        } else if (const RareCatchEntry* rc = FindRareCatch(icao)) {
+            String cs = rc->snapshot.callsign;
+            cs.trim();
+            if (!cs.isEmpty()) q = cs;
+        }
+        SetPinnedFlightQuery(q, true);
+        pinnedIcao = icao;
+        lastPinnedFetchMs = millis(); // already tracked locally; refresh on normal 15s cadence
+    }
+    ++dataVersion;
+}
+
 void AircraftManager::SetBrightness(int pct, bool persist)
 {
     dayBrightnessPct = constrain(pct, 5, 100);
@@ -298,8 +382,22 @@ std::vector<AircraftManager::SortedFlightItem> AircraftManager::GetSortedActiveF
 
 void AircraftManager::SelectNextFlight(int direction)
 {
-    auto list = GetSortedActiveFlights();
-    if (list.empty()) return;
+    auto all = GetSortedActiveFlights();
+    if (all.empty()) return;
+
+    std::vector<SortedFlightItem> list;
+#ifdef CROWPANEL_7
+    list.reserve(all.size());
+    for (const auto& item : all) {
+        auto it = trackedAircraft.find(item.icao);
+        if (it != trackedAircraft.end() && IsAircraftVisible(it->second)) {
+            list.push_back(item);
+        }
+    }
+    if (list.empty()) list = std::move(all);
+#else
+    list = std::move(all);
+#endif
 
     int curIdx = -1;
     for (size_t i = 0; i < list.size(); ++i) {
@@ -320,19 +418,61 @@ void AircraftManager::SelectNextFlight(int direction)
 
 bool AircraftManager::HandleContentTap(int x, int y)
 {
+    if (wifiModalOpen) {
+        const int mx = 110, my = 46, mw = 580, mh = 344;
+        const int btnX = mx + 236, btnY = my + mh - 60, btnW = mw - 258, btnH = 40;
+        if (x >= btnX && x <= btnX + btnW && y >= btnY && y <= btnY + btnH) {
+            unsigned long now = millis();
+            if (now < wifiResetConfirmUntilMs) {
+                Serial.println("[WIFI] Reset confirmed via modal");
+                wifiResetRequested = true;
+                wifiModalOpen = false;
+            } else {
+                wifiResetConfirmUntilMs = now + 4000;
+            }
+            return true;
+        }
+        wifiModalOpen = false;
+        wifiResetConfirmUntilMs = 0;
+        return true;
+    }
+
     if (statsModalOpen) {
+        if (!stats.rareCatches.empty()) {
+            const int mx = 90, my = 28, mw = 620;
+            const int ry = my + 60 + 86 + 16 + 24; // 214
+            const int count = static_cast<int>(min((size_t)4, stats.rareCatches.size()));
+            const int listTop = ry - 8;
+            const int listBottom = ry + count * 36 + 6;
+            if (x >= mx && x <= mx + mw && y >= listTop && y < listBottom) {
+                int idx = constrain((y - (ry - 2)) / 36, 0, count - 1);
+                const String icao = stats.rareCatches[idx].icao24;
+                Serial.printf("[STATS] Notable row %d tapped (%d,%d) -> %s\n", idx, x, y, icao.c_str());
+                statsModalOpen = false;
+                SelectFlight(icao);
+                SetViewMode(VIEW_PORTRAIT_POSTER, false);
+                return true;
+            }
+        }
+        Serial.printf("[STATS] Modal closed by tap (%d,%d)\n", x, y);
         statsModalOpen = false;
         return true;
     }
 
     if (viewMode == VIEW_RADAR_SPLIT) {
-        // Right card CLOSE tap zone (top-right of card)
-        if (x >= 720 && x <= 792 && y >= 8 && y <= 52 && IsDetailOpen()) {
-            DismissDetail();
-            return true;
+        // Right card header controls: CLOSE (×) and PIN / PINNED toggle
+        if (IsDetailOpen() && y >= 8 && y <= 56) {
+            if (x >= 748 && x <= 792) {
+                DismissDetail();
+                return true;
+            }
+            if (x >= 712 && x < 748) {
+                TogglePinFlight(selectedIcao);
+                return true;
+            }
         }
-        // Right card < PREV / NEXT > tap zone or cycle tap
-        if (x >= 452 && y < 436) {
+        // Right card tap cycles to next flight
+        if (x >= 436 && y < 430) {
             SelectNextFlight(1);
             return true;
         }
@@ -348,9 +488,8 @@ bool AircraftManager::HandleContentTap(int x, int y)
     }
 
     if (viewMode == VIEW_DEPARTURE_BOARD) {
-        // Rows start at y=84, height=48, up to 7 rows
-        const int rowStartY = 84;
-        const int rowH = 48;
+        const int rowStartY = 80;
+        const int rowH = 46;
         if (y >= rowStartY && y < rowStartY + 7 * rowH) {
             int rowIdx = (y - rowStartY) / rowH;
             auto list = GetSortedActiveFlights();
@@ -364,92 +503,172 @@ bool AircraftManager::HandleContentTap(int x, int y)
     }
 
     if (viewMode == VIEW_PORTRAIT_POSTER) {
+        // Pin icon button in top-right of aircraft header
+        if (x >= 404 && x <= 456 && y >= 16 && y <= 66) {
+            TogglePinFlight(selectedIcao);
+            return true;
+        }
         // Prev / Next buttons in bottom-right of poster card
-        if (y >= 384 && y < 436 && x >= 464 && x < 620) {
+        if (y >= 374 && y < 430 && x >= 464 && x < 626) {
             SelectNextFlight(-1);
             return true;
         }
-        if (y >= 384 && y < 436 && x >= 624 && x < 788) {
+        if (y >= 374 && y < 430 && x >= 626 && x < 792) {
             SelectNextFlight(1);
             return true;
         }
         // Tap anywhere else on poster cycles to next flight
-        if (y < 436) {
+        if (y < 430) {
             SelectNextFlight(1);
             return true;
         }
     }
 
+    if (viewMode == VIEW_BOARDING_PASS) {
+        if (x >= 492 && x <= 534 && y >= 18 && y <= 60) {
+            TogglePinFlight(selectedIcao);
+            return true;
+        }
+        if (y < 430) {
+            SelectNextFlight(x < 280 ? -1 : 1);
+            return true;
+        }
+    }
+
+    if (viewMode == VIEW_AMBIENT_CLOCK) {
+        if (y >= 312 && y < 426) {
+            auto list = GetSortedActiveFlights();
+            if (!list.empty()) {
+                SelectFlight(list[0].icao);
+                SetViewMode(VIEW_PORTRAIT_POSTER, false);
+                return true;
+            }
+        }
+        return false;
+    }
+
     return false;
 }
 
-void AircraftManager::Draw(LGFX_Sprite& backbuffer)
+void AircraftManager::Draw(LGFX_Sprite& backbuffer, bool radarOnly)
 {
     const ThemePalette& theme = GetTheme();
+    if (radarOnly && viewMode == VIEW_RADAR_SPLIT) {
+        DrawSplitRadarView(backbuffer, theme);
+        return;
+    }
+
     backbuffer.fillScreen(theme.bgPrimary);
 
     if (viewMode == VIEW_DEPARTURE_BOARD) {
         DrawDepartureBoardView(backbuffer, theme);
     } else if (viewMode == VIEW_PORTRAIT_POSTER) {
         DrawPortraitPosterView(backbuffer, theme);
+    } else if (viewMode == VIEW_BOARDING_PASS) {
+        DrawBoardingPassView(backbuffer, theme);
+    } else if (viewMode == VIEW_AMBIENT_CLOCK) {
+        DrawAmbientClockView(backbuffer, theme);
     } else {
         DrawSplitRadarView(backbuffer, theme);
+#ifdef CROWPANEL_7
+        if (IsDetailOpen()) {
+            DrawFlightDetail(backbuffer);
+        } else {
+            DrawIdleWelcomePanel(backbuffer, theme);
+        }
+#endif
     }
 
     if (statsModalOpen) {
         DrawStatsModal(backbuffer, theme);
     }
+    if (wifiModalOpen) {
+        DrawWifiModal(backbuffer, theme);
+    }
 }
 
 void AircraftManager::DrawRadarCircles(LGFX_Sprite& backbuffer, const ThemePalette& theme) const
 {
-    backbuffer.fillCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, RADAR_RADIUS, theme.bgSecondary);
+    backbuffer.fillCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, RADAR_RADIUS, theme.bgPrimary);
+    backbuffer.fillCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, (RADAR_RADIUS * 2) / 3, theme.bgSecondary);
 
-    // Crosshairs
-    backbuffer.drawFastHLine(RADAR_CENTRE_X - RADAR_RADIUS + 4, RADAR_CENTRE_Y, (RADAR_RADIUS - 4) * 2, theme.gridLine);
-    backbuffer.drawFastVLine(RADAR_CENTRE_X, RADAR_CENTRE_Y - RADAR_RADIUS + 4, (RADAR_RADIUS - 4) * 2, theme.gridLine);
+    // Subtle crosshairs
+    backbuffer.drawFastHLine(RADAR_CENTRE_X - RADAR_RADIUS + 6, RADAR_CENTRE_Y, (RADAR_RADIUS - 6) * 2, theme.gridLine);
+    backbuffer.drawFastVLine(RADAR_CENTRE_X, RADAR_CENTRE_Y - RADAR_RADIUS + 6, (RADAR_RADIUS - 6) * 2, theme.gridLine);
 
     // Concentric range rings
     backbuffer.drawCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, RADAR_RADIUS, theme.radarRingOuter);
     backbuffer.drawCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, (RADAR_RADIUS * 2) / 3, theme.radarRingInner);
     backbuffer.drawCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, RADAR_RADIUS / 3, theme.radarRingInner);
 
-    // Center home crosshair marker
-    backbuffer.fillCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, 3, theme.textAccent);
+    // Small cardinal ticks on outer ring
+    backbuffer.drawFastVLine(RADAR_CENTRE_X, RADAR_CENTRE_Y - RADAR_RADIUS, 6, theme.radarRingOuter);
+    backbuffer.drawFastVLine(RADAR_CENTRE_X, RADAR_CENTRE_Y + RADAR_RADIUS - 6, 6, theme.radarRingOuter);
+    backbuffer.drawFastHLine(RADAR_CENTRE_X - RADAR_RADIUS, RADAR_CENTRE_Y, 6, theme.radarRingOuter);
+    backbuffer.drawFastHLine(RADAR_CENTRE_X + RADAR_RADIUS - 6, RADAR_CENTRE_Y, 6, theme.radarRingOuter);
 
-    // Cardinal compass labels
-    UseFont(backbuffer, 1);
-    backbuffer.setTextSize(1);
+    // Center home marker
+    backbuffer.fillSmoothCircle(RADAR_CENTRE_X, RADAR_CENTRE_Y, 3, theme.textAccent);
+
+    // Cardinal labels
+    Ui::SetFont(backbuffer, FONT_XS);
     backbuffer.setTextColor(theme.textMuted);
-    backbuffer.drawCentreString("N", RADAR_CENTRE_X, RADAR_Y + 6);
-    backbuffer.drawCentreString("S", RADAR_CENTRE_X, RADAR_Y + RADAR_SIZE - 14);
-    backbuffer.drawString("W", RADAR_X + 6, RADAR_CENTRE_Y - 4);
-    backbuffer.drawRightString("E", RADAR_X + RADAR_SIZE - 6, RADAR_CENTRE_Y - 4);
+    backbuffer.drawCentreString("N", RADAR_CENTRE_X, RADAR_CENTRE_Y - RADAR_RADIUS + 8);
+    backbuffer.drawCentreString("S", RADAR_CENTRE_X, RADAR_CENTRE_Y + RADAR_RADIUS - 18);
+    backbuffer.drawString("W", RADAR_CENTRE_X - RADAR_RADIUS + 9, RADAR_CENTRE_Y - 5);
+    backbuffer.drawRightString("E", RADAR_CENTRE_X + RADAR_RADIUS - 9, RADAR_CENTRE_Y - 5);
 
-    // Range ring distance label
+    // Range ring labels at 45 deg (1/3, 2/3, and outer ring)
     float outerKm = static_cast<float>(rad * 111.32);
-    String rangeLabel = String(ConvertDistance(outerKm), outerKm < 15.0f ? 1 : 0) + " " + DistUnit();
-    backbuffer.drawString(rangeLabel, RADAR_CENTRE_X + 6, RADAR_Y + RADAR_SIZE / 3 - 10);
+    float outerDisp = ConvertDistance(outerKm);
+    int dec = (outerDisp < 15.0f) ? 1 : 0;
+    String r1Lbl    = String(outerDisp * 0.333f, dec) + " " + DistUnit();
+    String r2Lbl    = String(outerDisp * 0.667f, dec) + " " + DistUnit();
+    String outerLbl = String(outerDisp, dec) + " " + DistUnit();
+    int r1 = RADAR_RADIUS / 3;
+    int r2 = (RADAR_RADIUS * 2) / 3;
+    backbuffer.drawString(r1Lbl, RADAR_CENTRE_X + static_cast<int>(r1 * 0.707f) + 3, RADAR_CENTRE_Y - static_cast<int>(r1 * 0.707f) - 10);
+    backbuffer.drawString(r2Lbl, RADAR_CENTRE_X + static_cast<int>(r2 * 0.707f) + 3, RADAR_CENTRE_Y - static_cast<int>(r2 * 0.707f) - 10);
+    backbuffer.drawString(outerLbl, RADAR_CENTRE_X + static_cast<int>(RADAR_RADIUS * 0.707f) + 3, RADAR_CENTRE_Y - static_cast<int>(RADAR_RADIUS * 0.707f) - 10);
 }
 
 void AircraftManager::DrawAircraftTrail(LGFX_Sprite& backbuffer, const TrackedAircraft& tracked, const ThemePalette& theme, bool isSelected) const
 {
     if (tracked.trailCount < 2) return;
-    uint32_t col = isSelected ? theme.routeLine : theme.aircraftTrail;
+    uint32_t headCol = isSelected ? theme.routeLine
+                     : (altitudeColorEnabled ? AltitudeBandColor(tracked.state.baroAltitude, theme) : theme.aircraftTrail);
+
+#ifdef CROWPANEL_7
+    const int rMax2 = (RADAR_RADIUS - 2) * (RADAR_RADIUS - 2);
+    auto inRadarCircle = [&](int px, int py) {
+        int dx = px - RADAR_CENTRE_X;
+        int dy = py - RADAR_CENTRE_Y;
+        return dx * dx + dy * dy <= rMax2;
+    };
+#endif
 
     for (int i = 1; i < tracked.trailCount; ++i) {
+        uint8_t alpha = static_cast<uint8_t>(45 + (170 * i) / max(1, tracked.trailCount));
+        uint32_t segCol = Ui::Blend(theme.bgPrimary, headCol, alpha);
         auto [x0, y0] = ProjectCoordinateToScreen(tracked.trail[i - 1].lat, tracked.trail[i - 1].lon);
         auto [x1, y1] = ProjectCoordinateToScreen(tracked.trail[i].lat, tracked.trail[i].lon);
-        backbuffer.drawLine(x0, y0, x1, y1, col);
+#ifdef CROWPANEL_7
+        if (!inRadarCircle(x0, y0) || !inRadarCircle(x1, y1)) continue;
+#endif
+        backbuffer.drawLine(x0, y0, x1, y1, segCol);
     }
     auto [lastX, lastY] = ProjectCoordinateToScreen(tracked.trail[tracked.trailCount - 1].lat, tracked.trail[tracked.trailCount - 1].lon);
     auto [curLat, curLon] = tracked.GetDisplayPosition();
     auto [curX, curY] = ProjectCoordinateToScreen(curLat, curLon);
-    backbuffer.drawLine(lastX, lastY, curX, curY, col);
+#ifdef CROWPANEL_7
+    if (!inRadarCircle(lastX, lastY) || !inRadarCircle(curX, curY)) return;
+#endif
+    backbuffer.drawLine(lastX, lastY, curX, curY, headCol);
 }
 
 void AircraftManager::DrawAircraftInfo(LGFX_Sprite& backbuffer, int x, int y, const TrackedAircraft& tracked, const ThemePalette& theme, bool isSelected) const
 {
+    // Kept for small Waveshare target; CrowPanel uses decluttered label placement in DrawSplitRadarView
     const float speed = ConvertSpeed(tracked.state.velocity);
     const float alt = ConvertAltitude(tracked.state.baroAltitude);
 
@@ -458,14 +677,11 @@ void AircraftManager::DrawAircraftInfo(LGFX_Sprite& backbuffer, int x, int y, co
     backbuffer.setTextColor(isSelected ? theme.textPrimary : theme.textSecondary);
 
     String label = !tracked.state.callsign.isEmpty() ? tracked.state.callsign : tracked.state.icao24;
-    if (!tracked.state.typeCode.isEmpty()) {
-        label += " · " + tracked.state.typeCode;
-    }
+    if (!tracked.state.typeCode.isEmpty()) label += " " + tracked.state.typeCode;
     backbuffer.drawString(label, x + 8, y - 6);
 
     backbuffer.setTextColor(theme.textMuted);
-    String sub = String(alt, 0) + AltUnit() + " " + String(speed, 0) + SpeedUnit();
-    backbuffer.drawString(sub, x + 8, y + 4);
+    backbuffer.drawString(String(alt, 0) + AltUnit() + " " + String(speed, 0) + SpeedUnit(), x + 8, y + 4);
 }
 
 void AircraftManager::DrawAircraftTriangle(LGFX_Sprite& backbuffer, int x, int y, const TrackedAircraft& tracked, const ThemePalette& theme, bool isSelected, bool isPinned) const
@@ -475,18 +691,25 @@ void AircraftManager::DrawAircraftTriangle(LGFX_Sprite& backbuffer, int x, int y
     const float px = -dy;
     const float py = dx;
 
-    const float len = isSelected ? 8.0f : 6.5f;
-    const float wid = isSelected ? 4.5f : 3.5f;
+    const float len = (isSelected || isPinned) ? 8.5f : 6.5f;
+    const float wid = (isSelected || isPinned) ? 5.5f : 4.2f;
 
+    uint32_t col = isPinned ? theme.textPinned
+                 : (isSelected ? theme.aircraftSelected
+                 : (altitudeColorEnabled ? AltitudeBandColor(tracked.state.baroAltitude, theme) : theme.aircraftDot));
+
+    // Crisp swept plane/chevron silhouette
     const float tipX = x + dx * len;
     const float tipY = y + dy * len;
-    const float leftX = x - dx * len * 0.5f + px * wid;
-    const float leftY = y - dy * len * 0.5f + py * wid;
-    const float rightX = x - dx * len * 0.5f - px * wid;
-    const float rightY = y - dy * len * 0.5f - py * wid;
+    const float wingLX = x - dx * len * 0.25f + px * wid;
+    const float wingLY = y - dy * len * 0.25f + py * wid;
+    const float wingRX = x - dx * len * 0.25f - px * wid;
+    const float wingRY = y - dy * len * 0.25f - py * wid;
+    const float notchX = x - dx * len * 0.55f;
+    const float notchY = y - dy * len * 0.55f;
 
-    uint32_t col = isPinned ? theme.textPinned : (isSelected ? theme.aircraftSelected : theme.aircraftDot);
-    backbuffer.fillTriangle(tipX, tipY, leftX, leftY, rightX, rightY, col);
+    backbuffer.fillTriangle(tipX, tipY, wingLX, wingLY, notchX, notchY, col);
+    backbuffer.fillTriangle(tipX, tipY, wingRX, wingRY, notchX, notchY, col);
 
     if (isSelected || isPinned) {
         backbuffer.drawCircle(x, y, 12, col);
@@ -499,21 +722,116 @@ void AircraftManager::DrawAircraftTriangle(LGFX_Sprite& backbuffer, int x, int y
 void AircraftManager::DrawSplitRadarView(LGFX_Sprite& backbuffer, const ThemePalette& theme)
 {
 #ifdef CROWPANEL_7
-    backbuffer.setClipRect(RADAR_X, RADAR_Y, RADAR_SIZE, RADAR_SIZE);
-#endif
+    // Blit pre-rendered static radar scope (rings, crosshairs, range labels) instead of
+    // redrawing filled circles & VLW labels on every 30 FPS sweep tick.
+    if (!radarBgValid || radarBgTheme != theme.id || radarBgRad != rad || radarBgUnits != units) {
+        if (!radarBgValid) {
+            radarBgSpr.setColorDepth(16);
+            radarBgSpr.setPsram(true);
+            radarBgValid = radarBgSpr.createSprite(RADAR_SIZE, RADAR_SIZE);
+        }
+        if (radarBgValid) {
+            radarBgSpr.fillScreen(theme.bgPrimary);
+            radarBgSpr.fillRoundRect(0, 0, RADAR_SIZE, RADAR_SIZE, Ui::RAD_MD, theme.bgPrimary);
+            const int cx = RADAR_SIZE / 2 - 1;
+            const int cy = RADAR_SIZE / 2 - 1;
+            const int r  = RADAR_RADIUS;
+            radarBgSpr.fillCircle(cx, cy, r, theme.bgPrimary);
+            radarBgSpr.fillCircle(cx, cy, (r * 2) / 3, theme.bgSecondary);
+            radarBgSpr.drawFastHLine(cx - r + 6, cy, (r - 6) * 2, theme.gridLine);
+            radarBgSpr.drawFastVLine(cx, cy - r + 6, (r - 6) * 2, theme.gridLine);
+            radarBgSpr.drawCircle(cx, cy, r, theme.radarRingOuter);
+            radarBgSpr.drawCircle(cx, cy, (r * 2) / 3, theme.radarRingInner);
+            radarBgSpr.drawCircle(cx, cy, r / 3, theme.radarRingInner);
+            radarBgSpr.drawFastVLine(cx, cy - r, 6, theme.radarRingOuter);
+            radarBgSpr.drawFastVLine(cx, cy + r - 6, 6, theme.radarRingOuter);
+            radarBgSpr.drawFastHLine(cx - r, cy, 6, theme.radarRingOuter);
+            radarBgSpr.drawFastHLine(cx + r - 6, cy, 6, theme.radarRingOuter);
+            radarBgSpr.fillSmoothCircle(cx, cy, 3, theme.textAccent);
+
+            Ui::SetFont(radarBgSpr, FONT_XS);
+            radarBgSpr.setTextColor(theme.textMuted);
+            radarBgSpr.drawCentreString("N", cx, cy - r + 8);
+            radarBgSpr.drawCentreString("S", cx, cy + r - 18);
+            radarBgSpr.drawString("W", cx - r + 9, cy - 5);
+            radarBgSpr.drawRightString("E", cx + r - 9, cy - 5);
+
+            float outerKm = static_cast<float>(rad * 111.32);
+            float outerDisp = ConvertDistance(outerKm);
+            int dec = (outerDisp < 15.0f) ? 1 : 0;
+            String r1Lbl    = String(outerDisp * 0.333f, dec) + " " + DistUnit();
+            String r2Lbl    = String(outerDisp * 0.667f, dec) + " " + DistUnit();
+            String outerLbl = String(outerDisp, dec) + " " + DistUnit();
+            int r1 = r / 3;
+            int r2 = (r * 2) / 3;
+            radarBgSpr.drawString(r1Lbl, cx + static_cast<int>(r1 * 0.707f) + 3, cy - static_cast<int>(r1 * 0.707f) - 10);
+            radarBgSpr.drawString(r2Lbl, cx + static_cast<int>(r2 * 0.707f) + 3, cy - static_cast<int>(r2 * 0.707f) - 10);
+            radarBgSpr.drawString(outerLbl, cx + static_cast<int>(r * 0.707f) + 3, cy - static_cast<int>(r * 0.707f) - 10);
+            radarBgSpr.drawRoundRect(0, 0, RADAR_SIZE, RADAR_SIZE, Ui::RAD_MD, theme.borderSecondary);
+
+            radarBgTheme = theme.id;
+            radarBgRad = rad;
+            radarBgUnits = units;
+        }
+    }
+    if (radarBgValid) {
+        radarBgSpr.pushSprite(&backbuffer, RADAR_X, RADAR_Y);
+    } else {
+        Ui::DrawCard(backbuffer, RADAR_X, RADAR_Y, RADAR_SIZE, RADAR_SIZE, theme.bgPrimary, theme.borderSecondary, Ui::RAD_MD);
+        DrawRadarCircles(backbuffer, theme);
+    }
+    backbuffer.setClipRect(RADAR_X + 2, RADAR_Y + 2, RADAR_SIZE - 4, RADAR_SIZE - 4);
+#else
     DrawRadarCircles(backbuffer, theme);
+#endif
 
     if (displayScanline) {
+#ifdef CROWPANEL_7
+        // Fast smooth gradient radar sweep wedge using triangle fan (10x faster than fillArc)
+        const float angleRad = fmodf(millis() / 3000.0f, 6.2831853f);
+        const int slices = 8;
+        const float wedgeSpanRad = 0.58f; // ~33 deg
+        const float r = static_cast<float>(RADAR_RADIUS - 2);
+        for (int s = 0; s < slices; ++s) {
+            float a0 = angleRad - wedgeSpanRad + (wedgeSpanRad * s) / slices;
+            float a1 = angleRad - wedgeSpanRad + (wedgeSpanRad * (s + 1)) / slices;
+            uint8_t alpha = static_cast<uint8_t>(10 + (68 * (s + 1)) / slices);
+            uint32_t wedgeCol = Ui::Blend(theme.bgPrimary, theme.radarSweepLead, alpha);
+            int x0 = RADAR_CENTRE_X + static_cast<int>(std::cos(a0) * r);
+            int y0 = RADAR_CENTRE_Y + static_cast<int>(std::sin(a0) * r);
+            int x1 = RADAR_CENTRE_X + static_cast<int>(std::cos(a1) * r);
+            int y1 = RADAR_CENTRE_Y + static_cast<int>(std::sin(a1) * r);
+            backbuffer.fillTriangle(RADAR_CENTRE_X, RADAR_CENTRE_Y, x0, y0, x1, y1, wedgeCol);
+        }
+        backbuffer.drawLine(
+            RADAR_CENTRE_X, RADAR_CENTRE_Y,
+            RADAR_CENTRE_X + static_cast<int>(std::cos(angleRad) * r),
+            RADAR_CENTRE_Y + static_cast<int>(std::sin(angleRad) * r),
+            theme.radarSweepLead);
+#else
         DrawScanLines(
-            backbuffer,
-            RADAR_CENTRE_X,
-            RADAR_CENTRE_Y,
+            backbuffer, RADAR_CENTRE_X, RADAR_CENTRE_Y,
             RADAR_CENTRE_X + (std::cos(millis() / 3000.0f) * RADAR_RADIUS),
             RADAR_CENTRE_Y + (std::sin(millis() / 3000.0f) * RADAR_RADIUS),
             20, 140, 5, RADAR_RADIUS,
-            theme.radarSweepR, theme.radarSweepG, theme.radarSweepB
-        );
+            theme.radarSweepR, theme.radarSweepG, theme.radarSweepB);
+#endif
     }
+
+    struct LabelCandidate {
+        String icao;
+        int x, y;
+        float distKm;
+        bool isSelected;
+        bool isPinned;
+    };
+#ifdef CROWPANEL_7
+    const unsigned long nowLabelMs = millis();
+    const uint32_t labelKey = RenderSignature() ^ (static_cast<uint32_t>(units) << 20);
+    const bool recomputeLabels = displayInfoText &&
+        (cachedLabelsVer != labelKey || (nowLabelMs - cachedLabelsMs) >= 1000);
+#endif
+    std::vector<LabelCandidate> candidates;
 
     for (auto& [icao, tracked] : trackedAircraft) {
         bool isPinned = (!pinnedIcao.isEmpty() && icao == pinnedIcao);
@@ -522,78 +840,187 @@ void AircraftManager::DrawSplitRadarView(LGFX_Sprite& backbuffer, const ThemePal
         tracked.Tick();
         bool isSelected = (icao == selectedIcao);
 
-        DrawAircraftTrail(backbuffer, tracked, theme, isSelected);
-
         auto [predLat, predLon] = tracked.GetDisplayPosition();
         auto [x, y] = ProjectCoordinateToScreen(predLat, predLon);
 
+#ifdef CROWPANEL_7
+        const int dxC = x - RADAR_CENTRE_X;
+        const int dyC = y - RADAR_CENTRE_Y;
+        if (dxC * dxC + dyC * dyC > RADAR_RADIUS * RADAR_RADIUS) {
+            continue;
+        }
+#endif
+
+        DrawAircraftTrail(backbuffer, tracked, theme, isSelected);
+
+#ifndef CROWPANEL_7
         if (displayInfoText) {
             DrawAircraftInfo(backbuffer, x, y, tracked, theme, isSelected);
         }
+#else
+        if (recomputeLabels && (isSelected || (selectedIcao.isEmpty() && isPinned))) {
+            float dKm = HasLocationConfigured() ? AviationCatalog::ComputeDistanceKm(lat, lon, predLat, predLon) : 0.0f;
+            candidates.push_back({icao, x, y, dKm, isSelected, isPinned});
+        }
+#endif
 
         if (displayTriangles) {
             DrawAircraftTriangle(backbuffer, x, y, tracked, theme, isSelected, isPinned);
         } else {
-            backbuffer.fillCircle(x, y, isSelected ? 4 : 3, isSelected ? theme.aircraftSelected : theme.aircraftDot);
+            uint32_t col = isPinned ? theme.textPinned
+                         : (isSelected ? theme.aircraftSelected
+                         : (altitudeColorEnabled ? AltitudeBandColor(tracked.state.baroAltitude, theme) : theme.aircraftDot));
+            backbuffer.fillSmoothCircle(x, y, isSelected ? 4 : 3, col);
         }
     }
 
 #ifdef CROWPANEL_7
+    // Recompute non-overlapping label layout only when data changes or every 1s (not every 30 FPS tick)
+    if (recomputeLabels) {
+        cachedRadarLabels.clear();
+        cachedLabelsVer = labelKey;
+        cachedLabelsMs = nowLabelMs;
+
+        std::sort(candidates.begin(), candidates.end(), [](const LabelCandidate& a, const LabelCandidate& b) {
+            if (a.isPinned != b.isPinned) return a.isPinned > b.isPinned;
+            if (a.isSelected != b.isSelected) return a.isSelected > b.isSelected;
+            return a.distKm < b.distKm;
+        });
+
+        struct Box { int x, y, w, h; };
+        std::vector<Box> placed;
+        placed.push_back({RADAR_X + 6, RADAR_Y + 6, 114, 28});
+        if (!pinnedQuery.isEmpty()) placed.push_back({RADAR_X + RADAR_SIZE - 128, RADAR_Y + 6, 122, 28});
+
+        const int maxLabels = 9;
+        int drawn = 0;
+        const int offsets[8][2] = {
+            { 10, -14}, { 10,   4}, {-10, -14}, {-10,   4},
+            {  0, -28}, {  0,  12}, { 12, -24}, {-12, -24}
+        };
+
+        Ui::SetFont(backbuffer, FONT_XS);
+        for (const auto& c : candidates) {
+            if (drawn >= maxLabels && !c.isSelected && !c.isPinned) break;
+            auto it = trackedAircraft.find(c.icao);
+            if (it == trackedAircraft.end()) continue;
+            const TrackedAircraft& tr = it->second;
+
+            String l1 = !tr.state.callsign.isEmpty() ? tr.state.callsign : tr.state.icao24;
+            if (!tr.state.typeCode.isEmpty()) l1 += " · " + tr.state.typeCode;
+            String l2 = FormatAltCompact(tr.state.baroAltitude, units, tr.state.onGround);
+
+            int lw = max(static_cast<int>(backbuffer.textWidth(l1)), static_cast<int>(backbuffer.textWidth(l2))) + 10;
+            int lh = 26;
+
+            bool ok = false;
+            int bx = 0, by = 0;
+            for (int p = 0; p < 8; ++p) {
+                int ox = offsets[p][0];
+                int oy = offsets[p][1];
+                int candX = (ox < 0) ? (c.x + ox - lw) : (ox == 0 ? c.x - lw / 2 : c.x + ox);
+                int candY = c.y + oy;
+
+                if (candX < RADAR_X + 6 || candX + lw > RADAR_X + RADAR_SIZE - 6) continue;
+                if (candY < RADAR_Y + 6 || candY + lh > RADAR_Y + RADAR_SIZE - 6) continue;
+                auto inCircle = [&](int px, int py) {
+                    int dx = px - RADAR_CENTRE_X, dy = py - RADAR_CENTRE_Y;
+                    return dx * dx + dy * dy <= (RADAR_RADIUS - 4) * (RADAR_RADIUS - 4);
+                };
+                if (!inCircle(candX, candY) || !inCircle(candX + lw, candY) ||
+                    !inCircle(candX, candY + lh) || !inCircle(candX + lw, candY + lh)) continue;
+
+                bool overlaps = false;
+                for (const auto& b : placed) {
+                    if (candX < b.x + b.w + 3 && candX + lw + 3 > b.x &&
+                        candY < b.y + b.h + 3 && candY + lh + 3 > b.y) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) {
+                    bx = candX; by = candY; ok = true;
+                    break;
+                }
+            }
+
+            if (!ok && (c.isSelected || c.isPinned)) {
+                bx = constrain(c.x + 10, RADAR_X + 8, RADAR_X + RADAR_SIZE - lw - 8);
+                by = constrain(c.y - 12, RADAR_Y + 36, RADAR_Y + RADAR_SIZE - lh - 8);
+                ok = true;
+            }
+            if (!ok) continue;
+
+            placed.push_back({bx, by, lw, lh});
+            cachedRadarLabels.push_back({bx, by, lw, lh, l1, l2, c.isSelected || c.isPinned, c.isPinned});
+            drawn++;
+        }
+    }
+
+    if (displayInfoText && !cachedRadarLabels.empty()) {
+        Ui::SetFont(backbuffer, FONT_XS);
+        for (const auto& lbl : cachedRadarLabels) {
+            uint32_t pillBg = lbl.highlight
+                ? Ui::Blend(theme.bgPrimary, theme.bgHeader, 220)
+                : Ui::Blend(theme.bgPrimary, theme.bgSecondary, 200);
+            backbuffer.fillRoundRect(lbl.bx, lbl.by, lbl.lw, lbl.lh, 4, pillBg);
+            if (lbl.highlight) {
+                backbuffer.drawRoundRect(lbl.bx, lbl.by, lbl.lw, lbl.lh, 4, lbl.pinned ? theme.textPinned : theme.aircraftSelected);
+            }
+            backbuffer.setTextColor(lbl.highlight ? theme.textPrimary : theme.textSecondary);
+            backbuffer.drawString(lbl.l1, lbl.bx + 5, lbl.by + 2);
+            backbuffer.setTextColor(theme.textMuted);
+            backbuffer.drawString(lbl.l2, lbl.bx + 5, lbl.by + 13);
+        }
+    }
+
     backbuffer.clearClipRect();
 
     // Outer frame border around radar box
-    backbuffer.drawRoundRect(RADAR_X, RADAR_Y, RADAR_SIZE, RADAR_SIZE, 8, theme.borderSecondary);
+    backbuffer.drawRoundRect(RADAR_X, RADAR_Y, RADAR_SIZE, RADAR_SIZE, Ui::RAD_MD, theme.borderSecondary);
 
-    // Top-left radar overlay badge: active flight count
-    backbuffer.fillRoundRect(RADAR_X + 8, RADAR_Y + 8, 108, 22, 4, theme.bgHeader);
-    backbuffer.drawRoundRect(RADAR_X + 8, RADAR_Y + 8, 108, 22, 4, theme.borderSecondary);
-    UseFont(backbuffer, 1);
-    backbuffer.setTextColor(theme.textPrimary);
-    backbuffer.drawString(String(GetSortedActiveFlights().size()) + " AIRBORNE", RADAR_X + 16, RADAR_Y + 15);
+    // Top-left AIRBORNE badge (drawn above everything)
+    Ui::DrawPill(backbuffer, RADAR_X + 8, RADAR_Y + 8, 22,
+                 String(GetSortedActiveFlights().size()) + " AIRBORNE",
+                 theme.bgHeader, theme.borderSecondary, Ui::HeaderTextPrimary(theme), 120);
 
     if (!pinnedQuery.isEmpty()) {
-        backbuffer.fillRoundRect(RADAR_X + RADAR_SIZE - 124, RADAR_Y + 8, 116, 22, 4, theme.bgHeader);
-        backbuffer.drawRoundRect(RADAR_X + RADAR_SIZE - 124, RADAR_Y + 8, 116, 22, 4, theme.textPinned);
-        backbuffer.setTextColor(theme.textPinned);
-        backbuffer.drawCentreString("PIN: " + pinnedQuery, RADAR_X + RADAR_SIZE - 66, RADAR_Y + 15);
-    }
-
-    if (IsDetailOpen()) {
-        DrawFlightDetail(backbuffer);
-    } else {
-        DrawIdleWelcomePanel(backbuffer, theme);
+        Ui::SetFont(backbuffer, FONT_XS);
+        String pinLbl = "PIN " + pinnedQuery;
+        int pw = min(130, static_cast<int>(backbuffer.textWidth(pinLbl)) + 16);
+        Ui::DrawPill(backbuffer, RADAR_X + RADAR_SIZE - pw - 8, RADAR_Y + 8, 22,
+                     pinLbl, theme.bgHeader, theme.textPinned, theme.textPinned, 130);
     }
 #endif
 }
 
 void AircraftManager::DrawIdleWelcomePanel(LGFX_Sprite& buf, const ThemePalette& theme) const
 {
-    const int px = 452, py = 8, pw = 340, ph = 428;
+    const int px = 436, py = 8, pw = 356, ph = 418;
 
-    buf.fillRoundRect(px, py, pw, ph, 8, theme.bgCard);
-    buf.drawRoundRect(px, py, pw, ph, 8, theme.borderPrimary);
+    Ui::DrawCard(buf, px, py, pw, ph, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
 
-    // Header banner
-    buf.fillRoundRect(px + 2, py + 2, pw - 4, 54, 6, theme.bgHeader);
-    UseFont(buf, 4);
-    buf.setTextSize(1);
-    buf.setTextColor(theme.isLight ? lgfx::color888(250, 250, 250) : theme.textPrimary);
-    buf.drawString(TruncateToWidth(buf, giftTitle, pw - 24), px + 14, py + 8);
+    // Header banner (54px)
+    buf.fillRoundRect(px + 2, py + 2, pw - 4, 54, Ui::RAD_MD - 2, theme.bgHeader);
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(Ui::HeaderTextPrimary(theme));
+    buf.drawString(Ui::Ellipsize(buf, giftTitle, pw - 28, "welcome-title"), px + 14, py + 8);
 
-    UseFont(buf, 2);
-    buf.setTextColor(theme.isLight ? lgfx::color888(210, 220, 235) : theme.textSecondary);
-    buf.drawString(TruncateToWidth(buf, giftSubtitle, pw - 24), px + 14, py + 34);
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(Ui::HeaderTextSecondary(theme));
+    buf.drawString(Ui::Ellipsize(buf, giftSubtitle, pw - 28, "welcome-sub"), px + 14, py + 34);
 
-    int y = py + 68;
+    int y = py + 66;
     const int x = px + 14;
+    const int innerW = pw - 28;
 
     // Status message
-    UseFont(buf, 2);
+    Ui::SetFont(buf, FONT_SM);
     if (!HasLocationConfigured()) {
         buf.setTextColor(theme.textWarning);
         buf.drawString("Setup Required: Scan QR Below", x, y);
-        y += 20;
-        UseFont(buf, 1);
+        y += 19;
+        Ui::SetFont(buf, FONT_XS);
         buf.setTextColor(theme.textMuted);
         buf.drawString("Set home coordinates with 1 tap on your phone", x, y);
         y += 16;
@@ -603,70 +1030,68 @@ void AircraftManager::DrawIdleWelcomePanel(LGFX_Sprite& buf, const ThemePalette&
         if (activeCount == 0) {
             buf.drawString("Scanning local airspace...", x, y);
         } else {
-            buf.drawString(String(activeCount) + " aircraft in range — tap to inspect", x, y);
+            buf.drawString(String(activeCount) + " aircraft in range - tap to inspect", x, y);
         }
-        y += 20;
-        UseFont(buf, 1);
+        y += 19;
+        Ui::SetFont(buf, FONT_XS);
         buf.setTextColor(theme.textMuted);
         char coordBuf[64];
         float rangeDist = ConvertDistance(static_cast<float>(rad * 111.32));
-        snprintf(coordBuf, sizeof(coordBuf), "Home: %.3f, %.3f  |  Range: %.0f %s",
+        snprintf(coordBuf, sizeof(coordBuf), "Home: %.3f, %.3f | Range: %.0f %s",
             lat, lon, rangeDist, DistUnit().c_str());
-        buf.drawString(coordBuf, x, y);
+        buf.drawString(Ui::Ellipsize(buf, coordBuf, innerW, "welcome-coord"), x, y);
         y += 16;
     }
 
-    buf.drawFastHLine(x, y, pw - 28, theme.borderSecondary);
+    buf.drawFastHLine(x, y, innerW, theme.borderSecondary);
     y += 10;
 
-    // Mini Spotter Stats summary card
-    buf.fillRoundRect(x, y, pw - 28, 76, 6, theme.bgSecondary);
-    buf.drawRoundRect(x, y, pw - 28, 76, 6, theme.borderSecondary);
-    UseFont(buf, 1);
+    // Mini Spotter Stats summary card (74px)
+    Ui::DrawCard(buf, x, y, innerW, 74, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
+    Ui::SetFont(buf, FONT_XS);
     buf.setTextColor(theme.textAccent);
     buf.drawString("SESSION SPOTTER SUMMARY", x + 10, y + 8);
 
-    UseFont(buf, 2);
+    Ui::SetFont(buf, FONT_MD);
     buf.setTextColor(theme.textPrimary);
     buf.drawString("Spotted: " + String(stats.totalUniqueSeen), x + 10, y + 24);
+    Ui::SetFont(buf, FONT_SM);
     if (stats.closestDistKm < 99999.0f) {
-        String closeStr = "Closest: " + String(ConvertDistance(stats.closestDistKm), 1) + DistUnit() + " (" + stats.closestCallsign + ")";
-        buf.drawString(TruncateToWidth(buf, closeStr, pw - 48), x + 10, y + 46);
+        String closeStr = "Closest: " + String(ConvertDistance(stats.closestDistKm), 1) + " " + DistUnit() + " (" + stats.closestCallsign + ")";
+        buf.drawString(Ui::Ellipsize(buf, closeStr, innerW - 20, "welcome-close"), x + 10, y + 48);
     } else {
         buf.setTextColor(theme.textMuted);
-        buf.drawString("Waiting for first flyover...", x + 10, y + 46);
+        buf.drawString("Waiting for first flyover...", x + 10, y + 48);
     }
-    y += 88;
+    y += 84;
 
-    // Phone Setup & Live Remote Control QR Code box
-    buf.fillRoundRect(x, y, pw - 28, 170, 6, theme.bgSecondary);
-    buf.drawRoundRect(x, y, pw - 28, 170, 6, theme.borderSecondary);
+    // Phone Setup & Live Remote Control QR Code box (166px)
+    Ui::DrawCard(buf, x, y, innerW, 166, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
 
     String ipStr = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "microradar.local";
     String qrUrl = "http://" + ipStr + "/";
 
-    // White quiet-zone plate for scannable QR code
     const int qrBoxSize = 128;
-    const int qrX = x + 12;
-    const int qrY = y + 21;
+    const int qrX = x + 14;
+    const int qrY = y + 19;
     buf.fillRoundRect(qrX - 6, qrY - 6, qrBoxSize + 12, qrBoxSize + 12, 4, lgfx::color888(255, 255, 255));
     buf.qrcode(qrUrl, qrX, qrY, qrBoxSize, 3);
 
     int infoX = qrX + qrBoxSize + 16;
     int infoW = (px + pw - 18) - infoX;
-    UseFont(buf, 2);
+    Ui::SetFont(buf, FONT_MD);
     buf.setTextColor(theme.textPrimary);
-    buf.drawString("Phone Remote", infoX, y + 18);
+    buf.drawString("Phone Remote", infoX, y + 16);
     buf.drawString("& Easy Setup", infoX, y + 36);
 
-    UseFont(buf, 1);
+    Ui::SetFont(buf, FONT_XS);
     buf.setTextColor(theme.textSecondary);
-    DrawWrappedText(buf, infoX, y + 60, "Scan QR to switch themes, pin a flight, or set GPS location.", infoW, 13, 4);
+    DrawWrappedText(buf, infoX, y + 62, "Scan QR to switch themes, pin a flight, or set GPS.", infoW, 14, 4);
 
     buf.setTextColor(theme.textAccent);
     buf.drawString("microradar.local", infoX, y + 124);
     buf.setTextColor(theme.textMuted);
-    buf.drawString(ipStr, infoX, y + 138);
+    buf.drawString(Ui::Ellipsize(buf, ipStr, infoW, "welcome-ip"), infoX, y + 140);
 }
 
 void AircraftManager::DrawFlightDetail(LGFX_Sprite& buf)
@@ -674,17 +1099,18 @@ void AircraftManager::DrawFlightDetail(LGFX_Sprite& buf)
     if (selectedIcao.isEmpty()) return;
 
     auto it = trackedAircraft.find(selectedIcao);
-    if (it == trackedAircraft.end()) return;
+    const RareCatchEntry* rareFallback = (it == trackedAircraft.end()) ? FindRareCatch(selectedIcao) : nullptr;
+    if (it == trackedAircraft.end() && (!rareFallback || rareFallback->snapshot.icao24.isEmpty())) return;
 
-    const TrackedAircraft& tracked = it->second;
+    TrackedAircraft snapshotTracked(rareFallback ? rareFallback->snapshot : it->second.state, millis());
+    const TrackedAircraft& tracked = (it != trackedAircraft.end()) ? it->second : snapshotTracked;
     const ThemePalette& theme = GetTheme();
 
-    const int px = 452, py = 8, pw = 340, ph = 428;
+    const int px = 436, py = 8, pw = 356, ph = 418;
     const int x = px + 12;
-    const int innerW = pw - 24;
+    const int innerW = pw - 24; // 332px
 
-    buf.fillRoundRect(px, py, pw, ph, 8, theme.bgCard);
-    buf.drawRoundRect(px, py, pw, ph, 8, theme.borderPrimary);
+    Ui::DrawCard(buf, px, py, pw, ph, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
 
     AirlineInfo airline = AviationCatalog::LookupAirlineInfo(tracked.state.callsign, tracked.state.operatorName);
     AircraftTypeInfo typeInfo = AviationCatalog::LookupAircraftType(
@@ -694,80 +1120,79 @@ void AircraftManager::DrawFlightDetail(LGFX_Sprite& buf)
     );
     bool isPinned = (!pinnedIcao.isEmpty() && selectedIcao == pinnedIcao);
 
-    // 1. Top Header Strip: Carrier Logo Badge + Callsign/Airline + Close Button
-    buf.fillRoundRect(px + 2, py + 2, pw - 4, 52, 6, theme.bgHeader);
-    mediaCache.DrawCarrierBadge(buf, x, py + 10, 74, 34, airline, theme);
+    // 1. Top Header Strip (54px): Logo Plate + Callsign + Short Airline + Close/Badge
+    buf.fillRoundRect(px + 2, py + 2, pw - 4, 54, Ui::RAD_MD - 2, theme.bgHeader);
+    mediaCache.DrawCarrierBadge(buf, x, py + 12, 66, 32, airline, theme);
 
-    int titleX = x + 82;
-    UseFont(buf, 4);
-    buf.setTextSize(1);
-    buf.setTextColor(theme.isLight ? lgfx::color888(255, 255, 255) : theme.textPrimary);
+    int titleX = x + 74;
     String mainCall = !tracked.state.callsign.isEmpty() ? tracked.state.callsign : selectedIcao;
-    buf.drawString(mainCall, titleX, py + 7);
 
-    // Close / Pin pill in top right
-    if (isPinned) {
-        buf.fillRoundRect(px + pw - 74, py + 8, 62, 18, 4, theme.textPinned);
-        UseFont(buf, 1);
-        buf.setTextColor(lgfx::color888(15, 15, 20));
-        buf.drawCentreString("PINNED", px + pw - 43, py + 13);
-    } else if (typeInfo.isRareCatch && !typeInfo.rareBadge.isEmpty()) {
-        buf.fillRoundRect(px + pw - 86, py + 8, 74, 18, 4, theme.textWarning);
-        UseFont(buf, 1);
-        buf.setTextColor(lgfx::color888(15, 15, 20));
-        buf.drawCentreString(typeInfo.rareBadge, px + pw - 49, py + 13);
-    } else {
-        buf.drawRoundRect(px + pw - 58, py + 8, 46, 18, 4, theme.borderSecondary);
-        UseFont(buf, 1);
-        buf.setTextColor(theme.isLight ? lgfx::color888(220, 225, 235) : theme.textMuted);
-        buf.drawCentreString("CLOSE", px + pw - 35, py + 13);
-    }
+    // Pin icon button + Close button (×) on top right
+    Ui::DrawPinButton(buf, px + pw - 74, py + 12, 28, 28, isPinned, theme);
+    buf.fillRoundRect(px + pw - 40, py + 12, 28, 28, 6, Ui::Blend(theme.bgHeader, theme.bgSecondary, 140));
+    buf.drawRoundRect(px + pw - 40, py + 12, 28, 28, 6, theme.borderSecondary);
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(Ui::HeaderTextSecondary(theme));
+    buf.drawCentreString("×", px + pw - 26, py + 16);
+    int rightReserve = 82;
 
-    UseFont(buf, 2);
-    buf.setTextColor(theme.isLight ? lgfx::color888(215, 225, 240) : theme.textSecondary);
-    buf.drawString(TruncateToWidth(buf, airline.name, pw - 98), titleX, py + 32);
+    const Ui::FontRole callRoles[2] = { FONT_LG, FONT_MD };
+    String fitCall = Ui::FitText(buf, mainCall, innerW - 74 - rightReserve, callRoles, 2, "card-call");
+    buf.setTextColor(Ui::HeaderTextPrimary(theme));
+    buf.drawString(fitCall, titleX, py + 8);
 
-    int y = py + 60;
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(Ui::HeaderTextSecondary(theme));
+    String shortCarrier = ShortAirlineName(airline.name);
+    buf.drawString(Ui::Ellipsize(buf, shortCarrier, innerW - 74 - rightReserve, "card-airline"), titleX, py + 33);
 
-    // 2. Hero Aircraft Photo / Vector Silhouette Box (316 x 114)
-    const int heroH = 114;
+    int y = py + 64;
+
+    // 2. Hero Aircraft Photo / Shimmer Silhouette Box (332 x 142)
+    const int heroH = 142;
     mediaCache.DrawAircraftVisual(
         buf, x, y, innerW, heroH,
         selectedIcao, tracked.state.registration,
         typeInfo, theme, true
     );
 
-    // Distance & Bearing overlay badge on top-right of hero image
+    // Rare catch or emergency squawk badge on top-left of hero image
+    const bool isEmergency = (tracked.state.squawk == "7700" || tracked.state.squawk == "7600" || tracked.state.squawk == "7500");
+    if (isEmergency) {
+        Ui::DrawPill(buf, x + 6, y + 8, 20, "EMERG " + tracked.state.squawk, theme.textWarning, theme.textWarning, lgfx::color888(15, 15, 20), 100);
+    } else if (typeInfo.isRareCatch && !typeInfo.rareBadge.isEmpty()) {
+        Ui::DrawPill(buf, x + 6, y + 8, 20, typeInfo.rareBadge, theme.textWarning, theme.textWarning, lgfx::color888(15, 15, 20), 86);
+    }
+
+    // Distance & Bearing pill on top-right of hero image
     if (HasLocationConfigured()) {
         auto [predLat, predLon] = tracked.GetDisplayPosition();
         float distKm = AviationCatalog::ComputeDistanceKm(lat, lon, predLat, predLon);
         float brg = AviationCatalog::ComputeBearingDeg(lat, lon, predLat, predLon);
         String distText = String(ConvertDistance(distKm), distKm < 10.0f ? 1 : 0) + " " + DistUnit() + " " + AviationCatalog::BearingToCardinal(brg);
-
-        UseFont(buf, 1);
-        int pillW = max(58, static_cast<int>(buf.textWidth(distText)) + 16);
-        buf.fillRoundRect(x + innerW - pillW - 6, y + 20, pillW, 18, 4, theme.bgHeader);
-        buf.drawRoundRect(x + innerW - pillW - 6, y + 20, pillW, 18, 4, theme.borderPrimary);
-        buf.setTextColor(theme.isLight ? lgfx::color888(255, 255, 255) : theme.textAccent);
-        buf.drawCentreString(distText, x + innerW - pillW / 2 - 6, y + 24);
+        Ui::SetFont(buf, FONT_XS);
+        int pwPill = max(56, static_cast<int>(buf.textWidth(distText)) + 16);
+        Ui::DrawPill(buf, x + innerW - pwPill - 6, y + 8, 20, distText, theme.bgHeader, theme.borderSecondary, Ui::HeaderTextPrimary(theme), 120);
     }
 
     y += heroH + 8;
 
-    // 3. AvioFrame Route Card (Origin -> Destination + Progress Bar)
-    const int routeH = 98;
-    buf.fillRoundRect(x, y, innerW, routeH, 6, theme.bgSecondary);
-    buf.drawRoundRect(x, y, innerW, routeH, 6, theme.borderSecondary);
+    // 3. Route Block (332 x 84) — zero overlap between progress bar, time left, and single city line
+    const int routeH = 84;
+    Ui::DrawCard(buf, x, y, innerW, routeH, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
 
     String depCode = !selectedDetail.departureAirport.isEmpty() ? selectedDetail.departureAirport : "---";
     String arrCode = !selectedDetail.arrivalAirport.isEmpty() ? selectedDetail.arrivalAirport : "---";
 
-    UseFont(buf, 4);
+    Ui::SetFont(buf, FONT_XL);
     buf.setTextColor(theme.textPrimary);
-    buf.drawString(depCode, x + 12, y + 8);
-    buf.drawRightString(arrCode, x + innerW - 12, y + 8);
+    buf.drawString(depCode, x + 12, y + 6);
+    buf.drawRightString(arrCode, x + innerW - 12, y + 6);
+    const int depW = static_cast<int>(buf.textWidth(depCode));
+    const int arrW = static_cast<int>(buf.textWidth(arrCode));
+    const int barX = x + 12 + depW + 10;
+    const int barW = (x + innerW - 12 - arrW - 10) - barX;
 
-    // Compute route progress percentage if coordinates exist
     auto [curLat, curLon] = tracked.GetDisplayPosition();
     float totalKm = 0.0f, remKm = 0.0f;
     float progressPct = AviationCatalog::ComputeRouteProgressPct(
@@ -776,169 +1201,156 @@ void AircraftManager::DrawFlightDetail(LGFX_Sprite& buf)
         curLat, curLon, totalKm, remKm
     );
 
-    VectorArt::DrawRouteProgressBar(buf, x + 76, y + 14, innerW - 152, progressPct, theme);
+    if (barW >= 24) {
+        VectorArt::DrawRouteProgressBar(buf, barX, y + 16, barW, progressPct, theme);
+    }
 
-    // Progress % or Flight code above/below bar
-    UseFont(buf, 1);
-    buf.setTextColor(theme.textAccent);
+    Ui::SetFont(buf, FONT_XS);
     if (progressPct >= 0.0f && remKm > 0.0f) {
         String remText = String(ConvertDistance(remKm), 0) + " " + DistUnit() + " left";
         if (tracked.state.velocity > 25.0f) {
             int remMins = static_cast<int>((remKm * 1000.0f) / (tracked.state.velocity * 60.0f));
             if (remMins >= 60) {
-                remText += " | " + String(remMins / 60) + "h" + String(remMins % 60) + "m";
+                remText += " · " + String(remMins / 60) + "h " + String(remMins % 60) + "m";
             } else if (remMins > 0) {
-                remText += " | " + String(remMins) + "m";
+                remText += " · " + String(remMins) + "m";
             }
         }
-        buf.drawCentreString(remText, x + innerW / 2, y + 31);
+        buf.setTextColor(theme.textAccent);
+        buf.drawCentreString(remText, x + innerW / 2, y + 36);
     } else {
         buf.setTextColor(theme.textMuted);
         buf.drawCentreString(
-            selectedDetail.loaded ? "DIRECT ROUTE" : (selectedDetail.attempted ? "LOCAL TRACK" : "RESOLVING ROUTE..."),
-            x + innerW / 2, y + 31
-        );
+            selectedDetail.loaded ? "Direct route" : (selectedDetail.attempted ? "Local flight" : "Looking up route..."),
+            x + innerW / 2, y + 36);
     }
 
-    // Full airport / city names
-    UseFont(buf, 2);
+    // Single clean city-to-city line (no duplicate airport lines)
+    String depCity = !selectedDetail.departureCity.isEmpty() ? selectedDetail.departureCity : selectedDetail.departureAirportFull;
+    String arrCity = !selectedDetail.arrivalCity.isEmpty()   ? selectedDetail.arrivalCity   : selectedDetail.arrivalAirportFull;
+    Ui::SetFont(buf, FONT_SM);
     buf.setTextColor(theme.textSecondary);
-    String depLabel = !selectedDetail.departureCity.isEmpty()
-        ? selectedDetail.departureCity
-        : (!selectedDetail.departureAirportFull.isEmpty() ? selectedDetail.departureAirportFull : "Origin");
-    String arrLabel = !selectedDetail.arrivalCity.isEmpty()
-        ? selectedDetail.arrivalCity
-        : (!selectedDetail.arrivalAirportFull.isEmpty() ? selectedDetail.arrivalAirportFull : "Destination");
-
-    buf.drawString(TruncateToWidth(buf, depLabel, innerW / 2 - 14), x + 10, y + 48);
-    String arrTrunc = TruncateToWidth(buf, arrLabel, innerW / 2 - 14);
-    buf.drawRightString(arrTrunc, x + innerW - 10, y + 48);
-
-    // Full airport subtitle line
-    UseFont(buf, 1);
-    buf.setTextColor(theme.textMuted);
-    if (!selectedDetail.departureAirportFull.isEmpty()) {
-        buf.drawString(TruncateToWidth(buf, selectedDetail.departureAirportFull, innerW - 20), x + 10, y + 68);
-    }
-    if (!selectedDetail.arrivalAirportFull.isEmpty()) {
-        buf.drawString(TruncateToWidth(buf, "To: " + selectedDetail.arrivalAirportFull, innerW - 20), x + 10, y + 81);
+    if (!depCity.isEmpty() || !arrCity.isEmpty()) {
+        String pair = (depCity.isEmpty() ? String("Origin") : depCity) + " -> " + (arrCity.isEmpty() ? String("Destination") : arrCity);
+        buf.drawCentreString(Ui::Ellipsize(buf, pair, innerW - 20, "card-cities"), x + innerW / 2, y + 58);
+    } else {
+        buf.setTextColor(theme.textMuted);
+        buf.drawCentreString("Live ADS-B track", x + innerW / 2, y + 58);
     }
 
     y += routeH + 8;
 
-    // 4. Telemetry 2x2 Grid (Altitude, Ground Speed, Heading, Registration/ICAO)
-    const int cellW = (innerW - 8) / 2;
-    const int cellH = 44;
+    // 4. 2x3 StatTile Grid (3 cols x 2 rows = 6 tiles, 106x52 each)
+    const int gap = 6;
+    const int cellW = (innerW - gap * 2) / 3; // 106px
+    const int cellH = 52;
 
-    auto drawTelemetryCell = [&](int cx, int cy, const char* label, const String& val, const String& subVal) {
-        buf.fillRoundRect(cx, cy, cellW, cellH, 5, theme.bgSecondary);
-        buf.drawRoundRect(cx, cy, cellW, cellH, 5, theme.borderSecondary);
-        UseFont(buf, 1);
-        int subW = subVal.isEmpty() ? 0 : (static_cast<int>(buf.textWidth(subVal)) + 10);
-        buf.setTextColor(theme.textMuted);
-        buf.drawString(TruncateToWidth(buf, label, cellW - 16 - subW), cx + 8, cy + 5);
-        if (!subVal.isEmpty()) {
-            buf.setTextColor(theme.textAccent);
-            buf.drawRightString(subVal, cx + cellW - 8, cy + 5);
-        }
-        UseFont(buf, 2);
-        buf.setTextColor(theme.textPrimary);
-        buf.drawString(TruncateToWidth(buf, val, cellW - 16), cx + 8, cy + 21);
-    };
+    String altStr = FormatAltCompact(tracked.state.baroAltitude, units, tracked.state.onGround);
+    String spdStr = String(ConvertSpeed(tracked.state.velocity), 0) + " " + SpeedUnit();
 
-    const float alt = ConvertAltitude(tracked.state.baroAltitude);
-    const float spd = ConvertSpeed(tracked.state.velocity);
-    String vRateStr = "";
-    if (std::abs(tracked.state.verticalRate) >= 0.5f) {
-        float vr = ConvertAltitude(tracked.state.verticalRate) * 60.0f; // per min
-        vRateStr = String(vr > 0 ? "+" : "") + String(vr, 0) + "/m";
+    String vrStr = "LEVEL";
+    int vrDir = 0;
+    if (std::abs(tracked.state.verticalRate) >= 0.5f && std::abs(tracked.state.verticalRate) <= 60.0f) {
+        float vr = ConvertAltitude(tracked.state.verticalRate) * 60.0f;
+        vrStr = String(vr > 0 ? "+" : "") + String(vr, 0) + "/m";
+        vrDir = (tracked.state.verticalRate > 0) ? 1 : -1;
     }
 
-    drawTelemetryCell(x, y, "ALTITUDE", String(alt, 0) + " " + AltUnit(), vRateStr);
-    drawTelemetryCell(x + cellW + 8, y, "GROUND SPEED", String(spd, 0) + " " + SpeedUnit(), airline.formattedFlight);
-
-    y += cellH + 6;
     String hdgCard = AviationCatalog::BearingToCardinal(tracked.state.trueTrack);
+    String hdgStr  = String(tracked.state.trueTrack, 0) + "°";
+
     String regOrHex = !tracked.state.registration.isEmpty() ? tracked.state.registration : selectedIcao;
     regOrHex.toUpperCase();
-    String sqkStr = !tracked.state.squawk.isEmpty() ? ("SQK " + tracked.state.squawk) : ("HEX " + selectedIcao);
+    String sqkStr = !tracked.state.squawk.isEmpty() ? tracked.state.squawk : selectedIcao;
 
-    drawTelemetryCell(x, y, "HEADING", String(tracked.state.trueTrack, 0) + " deg", hdgCard);
-    drawTelemetryCell(x + cellW + 8, y, "TAIL / SQUAWK", regOrHex, sqkStr);
+    Ui::DrawStatTile(buf, x,                   y, cellW, cellH, "ALT",     altStr,   "", theme, FONT_MD);
+    Ui::DrawStatTile(buf, x + (cellW + gap),   y, cellW, cellH, "SPEED",   spdStr,   "", theme, FONT_MD);
+    Ui::DrawStatTile(buf, x + (cellW + gap)*2, y, cellW, cellH, "V/S",     vrStr,    "", theme, FONT_MD);
+    uint32_t vrCol = (vrDir > 0) ? theme.textAccent : ((vrDir < 0) ? theme.textWarning : theme.textMuted);
+    Ui::DrawVerticalArrow(buf, x + (cellW + gap) * 2 + cellW - 13, y + 12, vrDir, vrCol);
 
-    UseFont(buf, 1);
+    y += cellH + gap;
+    Ui::DrawStatTile(buf, x,                   y, cellW, cellH, "HDG",     hdgStr,   hdgCard, theme, FONT_MD);
+    Ui::DrawStatTile(buf, x + (cellW + gap),   y, cellW, cellH, "REG",     regOrHex, "", theme, FONT_MD);
+    Ui::DrawStatTile(buf, x + (cellW + gap)*2, y, cellW, cellH, !tracked.state.squawk.isEmpty() ? "SQUAWK" : "HEX", sqkStr, "", theme, FONT_MD);
 }
 
 void AircraftManager::DrawDepartureBoardView(LGFX_Sprite& buf, const ThemePalette& theme)
 {
-    // Full-screen 800x436 Retro Split-Flap / LED Airport Departure Board
-    const int bx = 8, by = 8, bw = 784, bh = 428;
+    const int bx = 8, by = 8, bw = 784, bh = 418;
 
-    buf.fillRoundRect(bx, by, bw, bh, 8, theme.bgCard);
-    buf.drawRoundRect(bx, by, bw, bh, 8, theme.borderPrimary);
+    Ui::DrawCard(buf, bx, by, bw, bh, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
 
-    // Top Terminal Header Banner
-    buf.fillRoundRect(bx + 2, by + 2, bw - 4, 44, 6, theme.bgHeader);
+    // Top Terminal Header Banner (44px)
+    buf.fillRoundRect(bx + 2, by + 2, bw - 4, 44, Ui::RAD_MD - 2, theme.bgHeader);
+    Ui::DrawPlaneGlyph(buf, bx + 24, by + 24, theme.textAccent, 11);
 
-    // Flap-style departure icon box
-    buf.fillRoundRect(bx + 12, by + 9, 32, 30, 4, theme.textAccent);
-    UseFont(buf, 2);
-    buf.setTextColor(lgfx::color888(15, 15, 20));
-    buf.drawCentreString("AIR", bx + 28, by + 16);
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(Ui::HeaderTextPrimary(theme));
+    String hdrTitle = Ui::Ellipsize(buf, giftTitle, 280, "board-title");
+    buf.drawString(hdrTitle, bx + 44, by + 13);
+    int titleEndX = bx + 44 + static_cast<int>(buf.textWidth(hdrTitle)) + 12;
 
-    UseFont(buf, 4);
-    buf.setTextColor(theme.isLight ? lgfx::color888(255, 255, 255) : theme.textPrimary);
-    buf.drawString(TruncateToWidth(buf, giftTitle + " | LIVE OVERHEAD BOARD", 520), bx + 54, by + 11);
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(Ui::HeaderTextSecondary(theme));
+    buf.drawString("LIVE OVERHEAD", titleEndX, by + 18);
 
-    // Live UTC / Local clock & flight count on right of header
+    // Live UTC / Local clock on right of header
     time_t nowUtc = time(nullptr);
-    char clockText[32] = "LIVE RADAR";
+    char clockText[32] = "LIVE";
     if (nowUtc > 1700000000) {
         time_t localT = nowUtc + (tzOffsetMinutes * 60);
         struct tm tmbuf;
         gmtime_r(&localT, &tmbuf);
-        strftime(clockText, sizeof(clockText), "%H:%M:%S", &tmbuf);
+        strftime(clockText, sizeof(clockText), use24HourClock ? "%H:%M:%S" : "%I:%M:%S %p", &tmbuf);
     }
-    UseFont(buf, 4);
+    Ui::SetFont(buf, FONT_LG);
     buf.setTextColor(theme.textAccent);
-    buf.drawRightString(clockText, bx + bw - 14, by + 11);
+    buf.drawRightString(clockText, bx + bw - 14, by + 13);
 
-    // Column Header Bar
-    const int colY = by + 50;
-    buf.fillRect(bx + 4, colY, bw - 8, 22, theme.bgSecondary);
-    buf.drawFastHLine(bx + 4, colY + 22, bw - 8, theme.borderSecondary);
+    // Column Header Bar (22px)
+    const int colY = by + 48;
+    buf.fillRect(bx + 2, colY, bw - 4, 22, theme.bgSecondary);
+    buf.drawFastHLine(bx + 2, colY + 22, bw - 4, theme.borderSecondary);
 
     const int cCarrier = bx + 14;
-    const int cFlight  = bx + 166;
-    const int cRoute   = bx + 266;
-    const int cType    = bx + 426;
-    const int cAlt     = bx + 538;
-    const int cSpeed   = bx + 628;
-    const int cDist    = bx + 704;
+    const int cFlight  = bx + 184;
+    const int cRoute   = bx + 274;
+    const int cType    = bx + 438;
+    const int cAlt     = bx + 556;
+    const int cSpeed   = bx + 644;
+    const int cDist    = bx + 718;
 
-    UseFont(buf, 1);
+    Ui::SetFont(buf, FONT_XS);
     buf.setTextColor(theme.textMuted);
-    buf.drawString("CARRIER",       cCarrier, colY + 7);
-    buf.drawString("FLIGHT",        cFlight,  colY + 7);
-    buf.drawString("ORIGIN > DEST", cRoute,   colY + 7);
-    buf.drawString("AIRCRAFT",      cType,    colY + 7);
-    buf.drawString("ALTITUDE",      cAlt,     colY + 7);
-    buf.drawString("SPEED",         cSpeed,   colY + 7);
-    buf.drawString("DISTANCE",      cDist,    colY + 7);
+    buf.drawString("CARRIER",       cCarrier, colY + 6);
+    buf.drawString("FLIGHT",        cFlight,  colY + 6);
+    buf.drawString("ROUTE",         cRoute,   colY + 6);
+    buf.drawString("AIRCRAFT",      cType,    colY + 6);
+    buf.drawString("ALTITUDE",      cAlt,     colY + 6);
+    buf.drawString("SPEED",         cSpeed,   colY + 6);
+    buf.drawString("DIST",          cDist,    colY + 6);
 
     auto list = GetSortedActiveFlights();
-    const int rowStartY = by + 76;
-    const int rowH = 48;
+    const int rowStartY = by + 72;
+    const int rowH = 46;
     const int maxRows = 7;
 
     if (list.empty()) {
-        UseFont(buf, 4);
-        buf.setTextColor(theme.textMuted);
-        buf.drawCentreString("NO AIRCRAFT CURRENTLY IN RANGE", bx + bw / 2, by + bh / 2 - 20);
-        UseFont(buf, 2);
-        buf.setTextColor(theme.textSecondary);
-        buf.drawCentreString("Increase zoom radius or pin a flight from http://microradar.local", bx + bw / 2, by + bh / 2 + 16);
-        UseFont(buf, 1);
+        Ui::SetFont(buf, FONT_LG);
+        if (!HasLocationConfigured()) {
+            buf.setTextColor(theme.textWarning);
+            buf.drawCentreString("SETUP REQUIRED — SET HOME LOCATION", bx + bw / 2, by + bh / 2 - 22);
+            Ui::SetFont(buf, FONT_SM);
+            buf.setTextColor(theme.textSecondary);
+            buf.drawCentreString("Tap the IP chip below for QR code, or open http://microradar.local", bx + bw / 2, by + bh / 2 + 12);
+        } else {
+            buf.setTextColor(theme.textMuted);
+            buf.drawCentreString("NO AIRCRAFT IN RANGE", bx + bw / 2, by + bh / 2 - 18);
+            Ui::SetFont(buf, FONT_SM);
+            buf.setTextColor(theme.textSecondary);
+            buf.drawCentreString("Increase zoom radius or pin a flight at http://microradar.local", bx + bw / 2, by + bh / 2 + 14);
+        }
         return;
     }
 
@@ -956,6 +1368,9 @@ void AircraftManager::DrawDepartureBoardView(LGFX_Sprite& buf, const ThemePalett
         }
     }
 
+    const Ui::FontRole cellRoles[2] = { FONT_SM, FONT_XS };
+    const Ui::FontRole numRoles[2]  = { FONT_MONO, FONT_XS };
+
     for (int i = 0; i < maxRows && i < (int)list.size(); ++i) {
         const auto& item = list[i];
         auto it = trackedAircraft.find(item.icao);
@@ -965,13 +1380,14 @@ void AircraftManager::DrawDepartureBoardView(LGFX_Sprite& buf, const ThemePalett
         int ry = rowStartY + i * rowH;
         bool isSel = (item.icao == selectedIcao);
 
-        // Split-flap row background tile
-        uint32_t rowBg = isSel ? theme.bgHeader : ((i % 2 == 0) ? theme.bgCard : theme.bgRowAlt);
-        buf.fillRoundRect(bx + 8, ry + 2, bw - 16, rowH - 4, 4, rowBg);
-        buf.drawRoundRect(bx + 8, ry + 2, bw - 16, rowH - 4, 4, item.isPinned ? theme.textPinned : (isSel ? theme.borderPrimary : theme.borderSecondary));
-
-        // Mechanical split-flap horizontal hinge line across the middle of the row
-        buf.drawFastHLine(bx + 10, ry + rowH / 2, bw - 20, theme.gridLine);
+        // Clean alternating surface rows + thin bottom separator (no hinge line)
+        uint32_t rowBg = isSel ? Ui::Blend(theme.bgCard, theme.bgHeader, 190)
+                               : ((i % 2 == 0) ? theme.bgCard : theme.bgRowAlt);
+        buf.fillRect(bx + 4, ry, bw - 8, rowH - 1, rowBg);
+        buf.drawFastHLine(bx + 12, ry + rowH - 1, bw - 24, theme.gridLine);
+        if (isSel || item.isPinned) {
+            buf.fillRect(bx + 4, ry + 4, 3, rowH - 9, item.isPinned ? theme.textPinned : theme.textAccent);
+        }
 
         AirlineInfo airline = AviationCatalog::LookupAirlineInfo(tracked.state.callsign, tracked.state.operatorName);
         AircraftTypeInfo typeInfo = AviationCatalog::LookupAircraftType(
@@ -980,117 +1396,128 @@ void AircraftManager::DrawDepartureBoardView(LGFX_Sprite& buf, const ThemePalett
             tracked.state.emitterCategory
         );
 
-        // 1. Carrier Badge + Name
-        mediaCache.DrawCarrierBadge(buf, cCarrier, ry + 8, 64, 32, airline, theme);
-        UseFont(buf, 2);
-        buf.setTextColor(isSel && theme.isLight ? lgfx::color888(255, 255, 255) : theme.textPrimary);
-        buf.drawString(TruncateToWidth(buf, airline.name, 80), cCarrier + 70, ry + 9);
+        uint32_t rowTextPrim = (isSel && theme.isLight) ? Ui::HeaderTextPrimary(theme) : theme.textPrimary;
+        uint32_t rowTextSec  = (isSel && theme.isLight) ? Ui::HeaderTextSecondary(theme) : theme.textSecondary;
 
-        UseFont(buf, 1);
+        // 1. Carrier Logo Plate + Short Name + Reg
+        mediaCache.DrawCarrierBadge(buf, cCarrier, ry + 7, 62, 30, airline, theme);
+        String carrierName = ShortAirlineName(airline.name);
+        String fitCarrier = Ui::FitText(buf, carrierName, 96, cellRoles, 2, "board-carrier");
+        buf.setTextColor(rowTextPrim);
+        buf.drawString(fitCarrier, cCarrier + 68, ry + 8);
+
+        Ui::SetFont(buf, FONT_XS);
         buf.setTextColor(theme.textMuted);
         String regOrHex = !tracked.state.registration.isEmpty() ? tracked.state.registration : item.icao;
         regOrHex.toUpperCase();
-        if (tracked.state.registration.isEmpty()) regOrHex = "ICAO " + regOrHex;
-        buf.drawString(regOrHex, cCarrier + 70, ry + 27);
+        buf.drawString(Ui::Ellipsize(buf, regOrHex, 96, "board-reg"), cCarrier + 68, ry + 26);
 
-        // 2. Flight / Callsign Flap
+        // 2. Flight / Callsign Chip
         String callStr = !tracked.state.callsign.isEmpty() ? tracked.state.callsign : regOrHex;
-        buf.fillRoundRect(cFlight, ry + 8, 92, 32, 3, theme.bgSecondary);
-        buf.drawRoundRect(cFlight, ry + 8, 92, 32, 3, theme.borderSecondary);
-        UseFont(buf, 2);
+        buf.fillRoundRect(cFlight, ry + 8, 82, 28, 4, theme.bgSecondary);
+        buf.drawRoundRect(cFlight, ry + 8, 82, 28, 4, theme.borderSecondary);
+        String fitCall = Ui::FitText(buf, callStr, 72, numRoles, 2, "board-flight");
         buf.setTextColor(item.isPinned ? theme.textPinned : theme.textAccent);
-        buf.drawString(callStr, cFlight + 8, ry + 16);
+        buf.drawCentreString(fitCall, cFlight + 41, ry + 22 - buf.fontHeight() / 2);
 
-        // 3. Route Flap (DEP > ARR)
-        buf.fillRoundRect(cRoute, ry + 8, 152, 32, 3, theme.bgSecondary);
-        buf.drawRoundRect(cRoute, ry + 8, 152, 32, 3, theme.borderSecondary);
+        // 3. Route (DEP -> ARR + City pair)
         auto routeIt = flightDetailCache.find(item.icao);
         if (routeIt != flightDetailCache.end() && routeIt->second.loaded) {
             String dep = !routeIt->second.departureAirport.isEmpty() ? routeIt->second.departureAirport : "---";
             String arr = !routeIt->second.arrivalAirport.isEmpty() ? routeIt->second.arrivalAirport : "---";
-            UseFont(buf, 2);
-            buf.setTextColor(theme.textPrimary);
-            buf.drawString(dep + "  >  " + arr, cRoute + 10, ry + 7);
+            Ui::SetFont(buf, FONT_MONO);
+            buf.setTextColor(rowTextPrim);
+            buf.drawString(dep + " -> " + arr, cRoute, ry + 7);
 
-            UseFont(buf, 1);
+            Ui::SetFont(buf, FONT_XS);
             buf.setTextColor(theme.textMuted);
             String cityPair = (!routeIt->second.departureCity.isEmpty() ? routeIt->second.departureCity : dep)
                             + " to "
                             + (!routeIt->second.arrivalCity.isEmpty() ? routeIt->second.arrivalCity : arr);
-            buf.drawString(TruncateToWidth(buf, cityPair, 134), cRoute + 10, ry + 25);
+            buf.drawString(Ui::Ellipsize(buf, cityPair, 154, "board-city"), cRoute, ry + 26);
         } else if (routeIt == flightDetailCache.end()) {
-            UseFont(buf, 1);
+            Ui::SetFont(buf, FONT_XS);
             buf.setTextColor(theme.textMuted);
-            buf.drawString("Looking up route...", cRoute + 10, ry + 18);
+            buf.drawString("Looking up route...", cRoute, ry + 17);
         } else {
-            UseFont(buf, 1);
+            Ui::SetFont(buf, FONT_XS);
             buf.setTextColor(theme.textMuted);
-            buf.drawString("Local / Unscheduled", cRoute + 10, ry + 18);
+            buf.drawString("Local flight", cRoute, ry + 17);
         }
 
         // 4. Aircraft Type
-        UseFont(buf, 2);
-        buf.setTextColor(isSel && theme.isLight ? lgfx::color888(255, 255, 255) : theme.textSecondary);
         String modelShort = !tracked.state.typeCode.isEmpty() ? tracked.state.typeCode : "----";
-        buf.drawString(modelShort, cType, ry + 8);
-        UseFont(buf, 1);
+        Ui::SetFont(buf, FONT_MONO);
+        buf.setTextColor(rowTextSec);
+        buf.drawString(Ui::Ellipsize(buf, modelShort, 108, "board-typecode"), cType, ry + 7);
+
+        Ui::SetFont(buf, FONT_XS);
         buf.setTextColor(typeInfo.isRareCatch ? theme.textWarning : theme.textMuted);
-        buf.drawString(TruncateToWidth(buf, typeInfo.fullName, 104), cType, ry + 27);
+        buf.drawString(Ui::Ellipsize(buf, FriendlyTypeName(typeInfo), 110, "board-typename"), cType, ry + 26);
 
         // 5. Altitude
-        float alt = ConvertAltitude(tracked.state.baroAltitude);
-        UseFont(buf, 2);
-        buf.setTextColor(isSel && theme.isLight ? lgfx::color888(255, 255, 255) : theme.textPrimary);
-        buf.drawString(String(alt, 0) + " " + AltUnit(), cAlt, ry + 9);
-        UseFont(buf, 1);
+        String altStr = FormatAltCompact(tracked.state.baroAltitude, units, tracked.state.onGround);
+        String fitAlt = Ui::FitText(buf, altStr, 80, numRoles, 2, "board-alt");
+        buf.setTextColor(rowTextPrim);
+        buf.drawString(fitAlt, cAlt, ry + 7);
+
+        Ui::SetFont(buf, FONT_XS);
         if (std::abs(tracked.state.verticalRate) > 0.6f) {
-            buf.setTextColor(tracked.state.verticalRate > 0 ? theme.textAccent : theme.textWarning);
-            buf.drawString(tracked.state.verticalRate > 0 ? "^ CLIMB" : "v DESC", cAlt, ry + 27);
+            bool climb = tracked.state.verticalRate > 0;
+            uint32_t vCol = climb ? theme.textAccent : theme.textWarning;
+            Ui::DrawVerticalArrow(buf, cAlt + 5, ry + 32, climb ? 1 : -1, vCol);
+            buf.setTextColor(vCol);
+            buf.drawString(climb ? "CLIMB" : "DESC", cAlt + 14, ry + 26);
         } else {
+            Ui::DrawVerticalArrow(buf, cAlt + 5, ry + 32, 0, theme.textMuted);
             buf.setTextColor(theme.textMuted);
-            buf.drawString("LEVEL", cAlt, ry + 27);
+            buf.drawString("LEVEL", cAlt + 14, ry + 26);
         }
 
         // 6. Ground Speed
         float spd = ConvertSpeed(tracked.state.velocity);
-        UseFont(buf, 2);
-        buf.setTextColor(isSel && theme.isLight ? lgfx::color888(255, 255, 255) : theme.textPrimary);
-        buf.drawString(String(spd, 0) + " " + SpeedUnit(), cSpeed, ry + 9);
-        UseFont(buf, 1);
+        String spdStr = String(spd, 0) + " " + SpeedUnit();
+        String fitSpd = Ui::FitText(buf, spdStr, 66, numRoles, 2, "board-spd");
+        buf.setTextColor(rowTextPrim);
+        buf.drawString(fitSpd, cSpeed, ry + 7);
+
+        Ui::SetFont(buf, FONT_XS);
         buf.setTextColor(theme.textMuted);
-        buf.drawString(String(tracked.state.trueTrack, 0) + " deg", cSpeed, ry + 27);
+        buf.drawString(String(tracked.state.trueTrack, 0) + " deg", cSpeed, ry + 26);
 
         // 7. Distance & Compass Bearing
-        UseFont(buf, 2);
-        buf.setTextColor(theme.textAccent);
         float dVal = ConvertDistance(item.distKm);
-        buf.drawString(String(dVal, dVal < 10.0f ? 1 : 0) + " " + DistUnit(), cDist, ry + 9);
-        UseFont(buf, 1);
-        buf.setTextColor(theme.textSecondary);
-        buf.drawString(String(AviationCatalog::BearingToCardinal(item.bearingDeg)) + (item.isPinned ? " PIN" : ""), cDist, ry + 27);
+        String distStr = String(dVal, dVal < 10.0f ? 1 : 0) + " " + DistUnit();
+        String fitDist = Ui::FitText(buf, distStr, 60, numRoles, 2, "board-dist");
+        buf.setTextColor(theme.textAccent);
+        buf.drawString(fitDist, cDist, ry + 7);
+
+        Ui::SetFont(buf, FONT_XS);
+        buf.setTextColor(rowTextSec);
+        String brgStr = String(AviationCatalog::BearingToCardinal(item.bearingDeg)) + (item.isPinned ? " PIN" : "");
+        buf.drawString(brgStr, cDist, ry + 26);
     }
 
-    // Bottom ticker inside board
-    UseFont(buf, 1);
+    // Single quiet footer line
+    Ui::SetFont(buf, FONT_XS);
     buf.setTextColor(theme.textMuted);
-    buf.drawString("TAP ANY FLIGHT ROW TO OPEN FULL AVIOFRAME POSTER", bx + 14, by + bh - 14);
-    String rightStat = "SESSION: " + String(stats.totalUniqueSeen) + " SPOTTED";
+    buf.drawString("Tap any flight for full poster", bx + 14, by + bh - 18);
+    String rightStat = "Session: " + String(stats.totalUniqueSeen) + " spotted";
     if (stats.closestDistKm < 99999.0f) {
-        rightStat += "  |  CLOSEST: " + String(ConvertDistance(stats.closestDistKm), 1) + " " + DistUnit() + " (" + stats.closestCallsign + ")";
+        rightStat += " | Closest: " + String(ConvertDistance(stats.closestDistKm), 1) + " " + DistUnit() + " (" + stats.closestCallsign + ")";
     }
-    buf.drawRightString(rightStat, bx + bw - 14, by + bh - 14);
+    buf.drawRightString(Ui::Ellipsize(buf, rightStat, 440, "board-footer"), bx + bw - 14, by + bh - 18);
 }
 
 void AircraftManager::DrawPortraitPosterView(LGFX_Sprite& buf, const ThemePalette& theme)
 {
-    // Full-screen 800x436 AvioFrame Gallery Portrait / Spotter Card Poster
-    const int bx = 8, by = 8, bw = 784, bh = 428;
+    const int bx = 8, by = 8, bw = 784, bh = 418;
 
-    buf.fillRoundRect(bx, by, bw, bh, 8, theme.bgCard);
-    buf.drawRoundRect(bx, by, bw, bh, 8, theme.borderPrimary);
+    Ui::DrawCard(buf, bx, by, bw, bh, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
 
-    // Ensure a flight is selected if any exist
-    if (selectedIcao.isEmpty() || trackedAircraft.find(selectedIcao) == trackedAircraft.end()) {
+    const RareCatchEntry* rareFallback = nullptr;
+    if (selectedIcao.isEmpty() ||
+        (trackedAircraft.find(selectedIcao) == trackedAircraft.end() && !(rareFallback = FindRareCatch(selectedIcao)))) {
         auto list = GetSortedActiveFlights();
         if (!list.empty()) {
             selectedIcao = list[0].icao;
@@ -1104,15 +1531,17 @@ void AircraftManager::DrawPortraitPosterView(LGFX_Sprite& buf, const ThemePalett
     }
 
     auto it = trackedAircraft.find(selectedIcao);
-    if (it == trackedAircraft.end()) {
-        // Fallback when zero flights are in range
+    if (it == trackedAircraft.end() && !rareFallback) {
+        rareFallback = FindRareCatch(selectedIcao);
+    }
+    if (it == trackedAircraft.end() && (!rareFallback || rareFallback->snapshot.icao24.isEmpty())) {
         DrawIdleWelcomePanel(buf, theme);
-        // Draw left-side big silhouette art
-        VectorArt::DrawAircraftSilhouette(buf, 16, 16, 424, 412, SIL_WIDEBODY_TWIN, theme, "A35K", giftTitle + " | " + giftSubtitle, "SCANNING SKIES", true);
+        VectorArt::DrawAircraftSilhouette(buf, 16, 16, 408, 402, SIL_WIDEBODY_TWIN, theme, "A35K", giftTitle + " | " + giftSubtitle, "SCANNING SKIES", true);
         return;
     }
 
-    const TrackedAircraft& tracked = it->second;
+    TrackedAircraft snapshotTracked(rareFallback ? rareFallback->snapshot : it->second.state, millis());
+    const TrackedAircraft& tracked = (it != trackedAircraft.end()) ? it->second : snapshotTracked;
     AirlineInfo airline = AviationCatalog::LookupAirlineInfo(tracked.state.callsign, tracked.state.operatorName);
     AircraftTypeInfo typeInfo = AviationCatalog::LookupAircraftType(
         tracked.state.typeCode,
@@ -1121,66 +1550,74 @@ void AircraftManager::DrawPortraitPosterView(LGFX_Sprite& buf, const ThemePalett
     );
     bool isPinned = (!pinnedIcao.isEmpty() && selectedIcao == pinnedIcao);
 
-    // LEFT COLUMN (440px wide): Header + Large Hero Photo/Illustration + Origin/Destination Poster Banner
-    const int lx = bx + 14;
+    // LEFT COLUMN (434px): Carrier Header + Hero Photo + Route Card
+    const int lx = bx + 12;
     const int lw = 434;
 
-    // Top Carrier & Callsign Banner
-    buf.fillRoundRect(lx, by + 12, lw, 64, 6, theme.bgHeader);
-    mediaCache.DrawCarrierBadge(buf, lx + 10, by + 20, 96, 48, airline, theme);
+    // 1. Carrier & Callsign Banner (62px)
+    buf.fillRoundRect(lx, by + 10, lw, 62, Ui::RAD_SM, theme.bgHeader);
+    mediaCache.DrawCarrierBadge(buf, lx + 10, by + 18, 90, 46, airline, theme);
 
-    int hTextX = lx + 118;
-    UseFont(buf, 4);
-    buf.setTextColor(theme.isLight ? lgfx::color888(255, 255, 255) : theme.textPrimary);
+    int hTextX = lx + 110;
     String mainCall = !tracked.state.callsign.isEmpty() ? tracked.state.callsign : selectedIcao;
-    buf.drawString(mainCall, hTextX, by + 18);
+    bool hasChip = (!airline.formattedFlight.isEmpty() && airline.formattedFlight != mainCall);
+    int cw = 0;
+    if (hasChip) {
+        Ui::SetFont(buf, FONT_XS);
+        cw = min(80, static_cast<int>(buf.textWidth(airline.formattedFlight)) + 14);
+    }
+    int chipReserve = hasChip ? (cw + 54) : 48;
 
-    if (!airline.formattedFlight.isEmpty() && airline.formattedFlight != mainCall) {
-        UseFont(buf, 2);
-        buf.setTextColor(theme.textAccent);
-        buf.drawRightString(airline.formattedFlight, lx + lw - 12, by + 22);
+    const Ui::FontRole pCallRoles[2] = { FONT_LG, FONT_MD };
+    String fitCall = Ui::FitText(buf, mainCall, lw - 110 - chipReserve, pCallRoles, 2, "poster-call");
+    buf.setTextColor(Ui::HeaderTextPrimary(theme));
+    buf.drawString(fitCall, hTextX, by + 16);
+
+    if (hasChip) {
+        Ui::DrawPill(buf, lx + lw - cw - 46, by + 22, 22, airline.formattedFlight,
+                     Ui::Blend(theme.bgHeader, theme.bgSecondary, 140), theme.borderSecondary, theme.textAccent, 80);
     }
 
-    UseFont(buf, 2);
-    buf.setTextColor(theme.isLight ? lgfx::color888(215, 225, 240) : theme.textSecondary);
-    buf.drawString(TruncateToWidth(buf, airline.name, lw - 130), hTextX, by + 48);
+    Ui::DrawPinButton(buf, lx + lw - 40, by + 18, 30, 30, isPinned, theme);
 
-    // Hero Aircraft Visual (434 x 212)
-    const int heroY = by + 84;
-    const int heroH = 212;
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(Ui::HeaderTextSecondary(theme));
+    buf.drawString(Ui::Ellipsize(buf, ShortAirlineName(airline.name), lw - 110 - 48, "poster-airline"), hTextX, by + 44);
+
+    // 2. Hero Aircraft Visual (434 x 214)
+    const int heroY = by + 80;
+    const int heroH = 214;
     mediaCache.DrawAircraftVisual(
         buf, lx, heroY, lw, heroH,
         selectedIcao, tracked.state.registration,
         typeInfo, theme, true
     );
 
-    // Pinned or Rare Catch badge ribbon on top-left of Hero box
-    if (isPinned) {
-        buf.fillRoundRect(lx + 10, heroY + 10, 118, 22, 4, theme.textPinned);
-        UseFont(buf, 2);
-        buf.setTextColor(lgfx::color888(15, 15, 20));
-        buf.drawCentreString("PINNED FLIGHT", lx + 69, heroY + 13);
+    const bool isEmergency = (tracked.state.squawk == "7700" || tracked.state.squawk == "7600" || tracked.state.squawk == "7500");
+    if (isEmergency) {
+        Ui::DrawPill(buf, lx + 10, heroY + 10, 22, "EMERGENCY SQK " + tracked.state.squawk, theme.textWarning, theme.textWarning, lgfx::color888(15, 15, 20), 160);
+    } else if (isPinned) {
+        Ui::DrawPill(buf, lx + 10, heroY + 10, 22, "PINNED FLIGHT", theme.textPinned, theme.textPinned, lgfx::color888(15, 15, 20), 130);
     } else if (typeInfo.isRareCatch && !typeInfo.rareBadge.isEmpty()) {
-        buf.fillRoundRect(lx + 10, heroY + 10, 118, 22, 4, theme.textWarning);
-        UseFont(buf, 2);
-        buf.setTextColor(lgfx::color888(15, 15, 20));
-        buf.drawCentreString(typeInfo.rareBadge, lx + 69, heroY + 13);
+        Ui::DrawPill(buf, lx + 10, heroY + 10, 22, typeInfo.rareBadge, theme.textWarning, theme.textWarning, lgfx::color888(15, 15, 20), 130);
     }
 
-    // Bottom Route Poster Card (434 x 116)
+    // 3. Route Poster Card (434 x 106)
     const int routeY = heroY + heroH + 8;
-    const int routeH = 116;
-    buf.fillRoundRect(lx, routeY, lw, routeH, 6, theme.bgSecondary);
-    buf.drawRoundRect(lx, routeY, lw, routeH, 6, theme.borderPrimary);
+    const int routeH = 106;
+    Ui::DrawCard(buf, lx, routeY, lw, routeH, theme.bgSecondary, theme.borderPrimary, Ui::RAD_SM);
 
     String depCode = !selectedDetail.departureAirport.isEmpty() ? selectedDetail.departureAirport : "---";
     String arrCode = !selectedDetail.arrivalAirport.isEmpty() ? selectedDetail.arrivalAirport : "---";
 
-    UseFont(buf, 6);
-    buf.setTextSize(1);
+    Ui::SetFont(buf, FONT_XL);
     buf.setTextColor(theme.textPrimary);
     buf.drawString(depCode, lx + 14, routeY + 10);
     buf.drawRightString(arrCode, lx + lw - 14, routeY + 10);
+    const int depW = static_cast<int>(buf.textWidth(depCode));
+    const int arrW = static_cast<int>(buf.textWidth(arrCode));
+    const int barX = lx + 14 + depW + 12;
+    const int barW = (lx + lw - 14 - arrW - 12) - barX;
 
     auto [curLat, curLon] = tracked.GetDisplayPosition();
     float totalKm = 0.0f, remKm = 0.0f;
@@ -1190,140 +1627,440 @@ void AircraftManager::DrawPortraitPosterView(LGFX_Sprite& buf, const ThemePalett
         curLat, curLon, totalKm, remKm
     );
 
-    VectorArt::DrawRouteProgressBar(buf, lx + 118, routeY + 24, lw - 236, progressPct, theme);
-
-    UseFont(buf, 1);
-    buf.setTextColor(theme.textAccent);
-    if (progressPct >= 0.0f) {
-        String pctStr = String(progressPct, 0) + "% COMPLETE";
-        if (remKm > 0.0f) {
-            pctStr += "  |  " + String(ConvertDistance(remKm), 0) + " " + DistUnit() + " REMAINING";
-        }
-        buf.drawCentreString(pctStr, lx + lw / 2, routeY + 44);
-    } else {
-        buf.drawCentreString(selectedDetail.loaded ? "EN ROUTE" : "LIVE ADS-B TELEMETRY", lx + lw / 2, routeY + 44);
+    if (barW >= 24) {
+        VectorArt::DrawRouteProgressBar(buf, barX, routeY + 22, barW, progressPct, theme);
     }
 
-    UseFont(buf, 2);
+    Ui::SetFont(buf, FONT_XS);
+    if (progressPct >= 0.0f) {
+        String pctStr = String(progressPct, 0) + "% complete";
+        if (remKm > 0.0f) {
+            pctStr += " · " + String(ConvertDistance(remKm), 0) + " " + DistUnit() + " left";
+        }
+        buf.setTextColor(theme.textAccent);
+        buf.drawCentreString(pctStr, lx + lw / 2, routeY + 42);
+    } else {
+        buf.setTextColor(theme.textMuted);
+        buf.drawCentreString(selectedDetail.loaded ? "En route" : (selectedDetail.attempted ? "Local flight" : "Looking up route..."), lx + lw / 2, routeY + 42);
+    }
+
+    // Clean single airport-to-airport line (no duplicate From/To clutter)
+    String depLabel = !selectedDetail.departureAirportFull.isEmpty() ? selectedDetail.departureAirportFull
+                    : (!selectedDetail.departureCity.isEmpty() ? selectedDetail.departureCity : "Origin");
+    String arrLabel = !selectedDetail.arrivalAirportFull.isEmpty() ? selectedDetail.arrivalAirportFull
+                    : (!selectedDetail.arrivalCity.isEmpty() ? selectedDetail.arrivalCity : "Destination");
+    Ui::SetFont(buf, FONT_SM);
     buf.setTextColor(theme.textSecondary);
-    String depName = !selectedDetail.departureAirportFull.isEmpty() ? selectedDetail.departureAirportFull : "Origin Airport";
-    String arrName = !selectedDetail.arrivalAirportFull.isEmpty() ? selectedDetail.arrivalAirportFull : "Destination Airport";
-    buf.drawString(TruncateToWidth(buf, "From: " + depName, lw - 28), lx + 14, routeY + 66);
-    buf.drawString(TruncateToWidth(buf, "To:   " + arrName, lw - 28), lx + 14, routeY + 88);
+    buf.drawString(Ui::Ellipsize(buf, depLabel + " -> " + arrLabel, lw - 28, "poster-route"), lx + 14, routeY + 72);
 
-    // RIGHT COLUMN (310px wide): Aircraft Specs + 6 Telemetry Cards + Mini Compass Locator + Prev/Next Buttons
+    // RIGHT COLUMN (316px wide): Aircraft Specs + 2x2 StatTiles + Mini Compass + Prev/Next Buttons
     const int rx = lx + lw + 12;
-    const int rw = (bx + bw - 14) - rx;
+    const int rw = (bx + bw - 12) - rx;
 
-    // Aircraft Model & Registration Banner
-    buf.fillRoundRect(rx, by + 12, rw, 54, 6, theme.bgSecondary);
-    buf.drawRoundRect(rx, by + 12, rw, 54, 6, theme.borderSecondary);
-    UseFont(buf, 1);
+    // Aircraft Model & Registration Banner (54px)
+    Ui::DrawCard(buf, rx, by + 10, rw, 54, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
+    Ui::SetFont(buf, FONT_XS);
     buf.setTextColor(theme.textMuted);
-    buf.drawString("AIRCRAFT MODEL", rx + 10, by + 18);
-    String regBadge = !tracked.state.registration.isEmpty() ? ("REG " + tracked.state.registration) : ("HEX " + selectedIcao);
+    buf.drawString("AIRCRAFT", rx + 10, by + 16);
+    String regBadge = !tracked.state.registration.isEmpty() ? tracked.state.registration : selectedIcao;
     regBadge.toUpperCase();
     buf.setTextColor(theme.textAccent);
-    buf.drawRightString(regBadge, rx + rw - 10, by + 18);
+    buf.drawRightString(regBadge, rx + rw - 10, by + 16);
 
-    UseFont(buf, 2);
+    const Ui::FontRole modelRoles[2] = { FONT_MD, FONT_SM };
+    String fitModel = Ui::FitText(buf, FriendlyTypeName(typeInfo), rw - 20, modelRoles, 2, "poster-model");
     buf.setTextColor(theme.textPrimary);
-    buf.drawString(TruncateToWidth(buf, typeInfo.fullName, rw - 20), rx + 10, by + 34);
+    buf.drawString(fitModel, rx + 10, by + 33);
 
-    // 3x2 Telemetry Grid
+    // 2x2 StatTile Grid (54px tall each)
     const int tCellW = (rw - 8) / 2;
     const int tCellH = 54;
-    int ty = by + 74;
+    int ty = by + 72;
 
-    auto drawPosterStat = [&](int cx, int cy, const char* label, const String& bigVal, const String& unitOrSub) {
-        buf.fillRoundRect(cx, cy, tCellW, tCellH, 5, theme.bgSecondary);
-        buf.drawRoundRect(cx, cy, tCellW, tCellH, 5, theme.borderSecondary);
-        UseFont(buf, 1);
-        buf.setTextColor(theme.textMuted);
-        buf.drawString(label, cx + 8, cy + 6);
-        UseFont(buf, 4);
-        buf.setTextColor(theme.textPrimary);
-        buf.drawString(TruncateToWidth(buf, bigVal, tCellW - 14), cx + 8, cy + 20);
-        UseFont(buf, 1);
-        buf.setTextColor(theme.textAccent);
-        buf.drawRightString(unitOrSub, cx + tCellW - 8, cy + 6);
-    };
-
-    float altVal = ConvertAltitude(tracked.state.baroAltitude);
-    float spdVal = ConvertSpeed(tracked.state.velocity);
+    String altStr = FormatAltCompact(tracked.state.baroAltitude, units, tracked.state.onGround);
+    String spdStr = String(ConvertSpeed(tracked.state.velocity), 0);
     float vrMin = ConvertAltitude(tracked.state.verticalRate) * 60.0f;
+    int vrDir = 0;
+    String vrStr = "LEVEL";
+    if (std::abs(tracked.state.verticalRate) >= 0.5f && std::abs(tracked.state.verticalRate) <= 60.0f) {
+        vrStr = String(vrMin > 0 ? "+" : "") + String(vrMin, 0);
+        vrDir = (tracked.state.verticalRate > 0) ? 1 : -1;
+    }
+
     float distKm = HasLocationConfigured() ? AviationCatalog::ComputeDistanceKm(lat, lon, curLat, curLon) : 0.0f;
     float brgDeg = HasLocationConfigured() ? AviationCatalog::ComputeBearingDeg(lat, lon, curLat, curLon) : 0.0f;
 
-    drawPosterStat(rx,              ty, "ALTITUDE",      String(altVal, 0), AltUnit());
-    drawPosterStat(rx + tCellW + 8, ty, "GROUND SPEED",  String(spdVal, 0), SpeedUnit());
+    Ui::DrawStatTile(buf, rx,              ty, tCellW, tCellH, "ALTITUDE",      altStr, "", theme, FONT_LG);
+    Ui::DrawStatTile(buf, rx + tCellW + 8, ty, tCellW, tCellH, "GROUND SPEED",  spdStr, SpeedUnit(), theme, FONT_LG);
     ty += tCellH + 8;
 
-    drawPosterStat(rx,              ty, "VERTICAL RATE", String(vrMin > 0 ? "+" : "") + String(vrMin, 0), AltUnit() + "/m");
-    drawPosterStat(rx + tCellW + 8, ty, "TRACK HEADING", String(tracked.state.trueTrack, 0) + " deg", AviationCatalog::BearingToCardinal(tracked.state.trueTrack));
+    Ui::DrawStatTile(buf, rx,              ty, tCellW, tCellH, "VERT RATE",     vrStr,  AltUnit() + "/m", theme, FONT_LG);
+    {
+        uint32_t vrCol = (vrDir > 0) ? theme.textAccent : ((vrDir < 0) ? theme.textWarning : theme.textMuted);
+        Ui::DrawVerticalArrow(buf, rx + tCellW - 14, ty + tCellH - 16, vrDir, vrCol);
+    }
+    Ui::DrawStatTile(buf, rx + tCellW + 8, ty, tCellW, tCellH, "HEADING",       String(tracked.state.trueTrack, 0) + "°",
+                     AviationCatalog::BearingToCardinal(tracked.state.trueTrack), theme, FONT_LG);
     ty += tCellH + 8;
 
-    // Mini Compass Radar Widget + Distance Card
+    // Mini Compass Radar Widget + Distance Card (112px)
     const int locH = 112;
-    buf.fillRoundRect(rx, ty, rw, locH, 6, theme.bgSecondary);
-    buf.drawRoundRect(rx, ty, rw, locH, 6, theme.borderSecondary);
+    Ui::DrawCard(buf, rx, ty, rw, locH, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
 
     float maxRangeKm = static_cast<float>(rad * 111.32);
-    VectorArt::DrawMiniCompassRadar(buf, rx + 58, ty + locH / 2, 44, brgDeg, distKm, maxRangeKm, tracked.state.trueTrack, theme);
+    VectorArt::DrawMiniCompassRadar(buf, rx + 56, ty + locH / 2, 42, brgDeg, distKm, maxRangeKm, tracked.state.trueTrack, theme);
 
-    int locTextX = rx + 114;
-    UseFont(buf, 1);
+    int locTextX = rx + 110;
+    Ui::SetFont(buf, FONT_XS);
     buf.setTextColor(theme.textMuted);
     buf.drawString("DISTANCE FROM HOME", locTextX, ty + 12);
 
-    UseFont(buf, 4);
+    Ui::SetFont(buf, FONT_LG);
     buf.setTextColor(theme.textAccent);
     float dConv = ConvertDistance(distKm);
     buf.drawString(String(dConv, dConv < 10.0f ? 1 : 0) + " " + DistUnit(), locTextX, ty + 28);
 
-    UseFont(buf, 2);
+    Ui::SetFont(buf, FONT_SM);
     buf.setTextColor(theme.textPrimary);
-    buf.drawString("Bearing: " + String(brgDeg, 0) + " deg (" + AviationCatalog::BearingToCardinal(brgDeg) + ")", locTextX, ty + 58);
+    buf.drawString("Bearing: " + String(brgDeg, 0) + "° " + AviationCatalog::BearingToCardinal(brgDeg), locTextX, ty + 58);
 
-    UseFont(buf, 1);
+    Ui::SetFont(buf, FONT_XS);
     buf.setTextColor(theme.textMuted);
-    String sqkInfo = "ICAO: " + selectedIcao + (!tracked.state.squawk.isEmpty() ? ("  |  SQK: " + tracked.state.squawk) : "");
-    buf.drawString(sqkInfo, locTextX, ty + 84);
+    String sqkInfo = "ICAO " + selectedIcao + (!tracked.state.squawk.isEmpty() ? (" · SQK " + tracked.state.squawk) : "");
+    buf.drawString(Ui::Ellipsize(buf, sqkInfo, rw - 120, "poster-icao"), locTextX, ty + 84);
 
     ty += locH + 8;
 
-    // < PREV FLIGHT and NEXT FLIGHT > touch buttons
+    // < PREV FLIGHT and NEXT FLIGHT > buttons (40px touch target)
     const int btnW = (rw - 8) / 2;
-    const int btnH = 38;
-    buf.fillRoundRect(rx, ty, btnW, btnH, 5, theme.buttonBg);
-    buf.drawRoundRect(rx, ty, btnW, btnH, 5, theme.buttonBorder);
-    buf.fillRoundRect(rx + btnW + 8, ty, btnW, btnH, 5, theme.buttonBg);
-    buf.drawRoundRect(rx + btnW + 8, ty, btnW, btnH, 5, theme.buttonBorder);
+    const int btnH = 40;
+    const Ui::FontRole pBtnRoles[2] = { FONT_MD, FONT_SM };
 
-    UseFont(buf, 2);
+    Ui::DrawCard(buf, rx, ty, btnW, btnH, theme.buttonBg, theme.buttonBorder, Ui::RAD_SM);
+    Ui::DrawCard(buf, rx + btnW + 8, ty, btnW, btnH, theme.buttonBg, theme.buttonBorder, Ui::RAD_SM);
+
     buf.setTextColor(theme.buttonText);
-    buf.drawCentreString("< PREV FLIGHT", rx + btnW / 2, ty + 11);
-    buf.drawCentreString("NEXT FLIGHT >", rx + btnW + 8 + btnW / 2, ty + 11);
-    UseFont(buf, 1);
+    String prevLbl = Ui::FitText(buf, "← PREV", btnW - 12, pBtnRoles, 2, "poster-prev");
+    buf.drawCentreString(prevLbl, rx + btnW / 2, ty + (btnH - buf.fontHeight()) / 2);
+    String nextLbl = Ui::FitText(buf, "NEXT →", btnW - 12, pBtnRoles, 2, "poster-next");
+    buf.drawCentreString(nextLbl, rx + btnW + 8 + btnW / 2, ty + (btnH - buf.fontHeight()) / 2);
+}
+
+void AircraftManager::DrawBoardingPassView(LGFX_Sprite& buf, const ThemePalette& theme)
+{
+    const int bx = 8, by = 8, bw = 784, bh = 418;
+    Ui::DrawCard(buf, bx, by, bw, bh, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
+
+    const RareCatchEntry* rareFallback = nullptr;
+    if (selectedIcao.isEmpty() ||
+        (trackedAircraft.find(selectedIcao) == trackedAircraft.end() && !(rareFallback = FindRareCatch(selectedIcao)))) {
+        auto list = GetSortedActiveFlights();
+        if (!list.empty()) {
+            selectedIcao = list[0].icao;
+            auto cached = flightDetailCache.find(selectedIcao);
+            if (cached != flightDetailCache.end() && cached->second.attempted) {
+                selectedDetail = cached->second;
+            } else if (millis() - lastRouteLookupMs >= ROUTE_LOOKUP_COOLDOWN_MS) {
+                PopulateFlightDetail(selectedIcao, false);
+            }
+        }
+    }
+
+    auto it = trackedAircraft.find(selectedIcao);
+    if (it == trackedAircraft.end() && !rareFallback) rareFallback = FindRareCatch(selectedIcao);
+    if (it == trackedAircraft.end() && (!rareFallback || rareFallback->snapshot.icao24.isEmpty())) {
+        DrawIdleWelcomePanel(buf, theme);
+        VectorArt::DrawAircraftSilhouette(buf, 16, 16, 408, 402, SIL_WIDEBODY_TWIN, theme, "A35K", giftTitle + " | BOARDING PASS", "SCANNING SKIES", true);
+        return;
+    }
+
+    TrackedAircraft snapshotTracked(rareFallback ? rareFallback->snapshot : it->second.state, millis());
+    const TrackedAircraft& tracked = (it != trackedAircraft.end()) ? it->second : snapshotTracked;
+    AirlineInfo airline = AviationCatalog::LookupAirlineInfo(tracked.state.callsign, tracked.state.operatorName);
+    AircraftTypeInfo typeInfo = AviationCatalog::LookupAircraftType(tracked.state.typeCode, tracked.state.typeDescription, tracked.state.emitterCategory);
+    bool isPinned = (!pinnedIcao.isEmpty() && selectedIcao == pinnedIcao);
+
+    const int stubX = bx + 542;
+    const uint32_t hdrColor = airline.matched ? airline.primaryColor : theme.bgHeader;
+
+    // Top airline-colored boarding pass header
+    buf.fillRoundRect(bx + 2, by + 2, bw - 4, 62, Ui::RAD_MD - 2, hdrColor);
+    mediaCache.DrawCarrierBadge(buf, bx + 16, by + 13, 84, 40, airline, theme);
+
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(lgfx::color888(255, 255, 255));
+    buf.drawString(Ui::Ellipsize(buf, ShortAirlineName(airline.name), 310, "ticket-airline"), bx + 112, by + 12);
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(lgfx::color888(220, 232, 245));
+    buf.drawString("BOARDING PASS · LIVE ADS-B", bx + 112, by + 40);
+
+    Ui::DrawPinButton(buf, stubX - 48, by + 18, 30, 30, isPinned, theme);
+
+    // Stub header
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(lgfx::color888(255, 255, 255));
+    String callStr = !tracked.state.callsign.isEmpty() ? tracked.state.callsign : selectedIcao;
+    buf.drawString(Ui::Ellipsize(buf, callStr, 150, "ticket-stub-call"), stubX + 18, by + 14);
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(lgfx::color888(220, 232, 245));
+    buf.drawString("BOARDING PASS", stubX + 18, by + 38);
+
+    // Perforated vertical tear-off line + notches
+    for (int py = by + 72; py < by + bh - 14; py += 12) {
+        buf.drawFastVLine(stubX, py, 6, theme.borderPrimary);
+    }
+    buf.fillCircle(stubX, by, 10, theme.bgPrimary);
+    buf.fillCircle(stubX, by + bh, 10, theme.bgPrimary);
+
+    // Left main ticket: Giant DEP -> ARR
+    const int lx = bx + 20;
+    const int lw = stubX - lx - 20;
+    String depCode = !selectedDetail.departureAirport.isEmpty() ? selectedDetail.departureAirport : "---";
+    String arrCode = !selectedDetail.arrivalAirport.isEmpty() ? selectedDetail.arrivalAirport : "---";
+
+    Ui::SetFont(buf, FONT_XL);
+    buf.setTextColor(theme.textPrimary);
+    buf.drawString(depCode, lx, by + 84);
+    buf.drawRightString(arrCode, lx + lw, by + 84);
+
+    const int depW = static_cast<int>(buf.textWidth(depCode));
+    const int arrW = static_cast<int>(buf.textWidth(arrCode));
+    const int barX = lx + depW + 18;
+    const int barW = (lx + lw - arrW - 18) - barX;
+
+    auto [curLat, curLon] = tracked.GetDisplayPosition();
+    float totalKm = 0.0f, remKm = 0.0f;
+    float progressPct = AviationCatalog::ComputeRouteProgressPct(
+        selectedDetail.depLat, selectedDetail.depLon,
+        selectedDetail.arrLat, selectedDetail.arrLon,
+        curLat, curLon, totalKm, remKm);
+    if (barW >= 24) {
+        VectorArt::DrawRouteProgressBar(buf, barX, by + 98, barW, progressPct, theme);
+    }
+
+    // City / airport names
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(theme.textSecondary);
+    String depCity = !selectedDetail.departureCity.isEmpty() ? selectedDetail.departureCity
+                   : (!selectedDetail.departureAirportFull.isEmpty() ? selectedDetail.departureAirportFull : "Origin");
+    String arrCity = !selectedDetail.arrivalCity.isEmpty() ? selectedDetail.arrivalCity
+                   : (!selectedDetail.arrivalAirportFull.isEmpty() ? selectedDetail.arrivalAirportFull : "Destination");
+    buf.drawString(Ui::Ellipsize(buf, depCity, lw / 2 - 8, "ticket-dep"), lx, by + 130);
+    buf.drawRightString(Ui::Ellipsize(buf, arrCity, lw / 2 - 8, "ticket-arr"), lx + lw, by + 130);
+
+    // Ticket info grid (2 rows x 3 cols)
+    int gy = by + 168;
+    const int gW = (lw - 16) / 3;
+    const int gH = 68;
+    String regStr = !tracked.state.registration.isEmpty() ? tracked.state.registration : selectedIcao;
+    regStr.toUpperCase();
+    String altStr = FormatAltCompact(tracked.state.baroAltitude, units, tracked.state.onGround);
+    String spdStr = String(ConvertSpeed(tracked.state.velocity), 0) + " " + SpeedUnit();
+    float distKm = HasLocationConfigured() ? AviationCatalog::ComputeDistanceKm(lat, lon, curLat, curLon) : 0.0f;
+    float brgDeg = HasLocationConfigured() ? AviationCatalog::ComputeBearingDeg(lat, lon, curLat, curLon) : 0.0f;
+    String distStr = String(ConvertDistance(distKm), distKm < 10.0f ? 1 : 0) + " " + DistUnit();
+
+    Ui::DrawStatTile(buf, lx,               gy, gW, gH, "FLIGHT",   callStr, airline.formattedFlight, theme, FONT_LG);
+    Ui::DrawStatTile(buf, lx + gW + 8,      gy, gW, gH, "AIRCRAFT", FriendlyTypeName(typeInfo), typeInfo.code, theme, FONT_MD);
+    Ui::DrawStatTile(buf, lx + (gW + 8)*2,  gy, gW, gH, "TAIL REG", regStr, !tracked.state.squawk.isEmpty() ? ("SQK " + tracked.state.squawk) : "", theme, FONT_MD);
+
+    gy += gH + 10;
+    Ui::DrawStatTile(buf, lx,               gy, gW, gH, "ALTITUDE", altStr, "", theme, FONT_LG);
+    int vrDir = (std::abs(tracked.state.verticalRate) > 0.6f) ? (tracked.state.verticalRate > 0 ? 1 : -1) : 0;
+    uint32_t vrCol = (vrDir > 0) ? theme.textAccent : ((vrDir < 0) ? theme.textWarning : theme.textMuted);
+    Ui::DrawVerticalArrow(buf, lx + gW - 14, gy + 12, vrDir, vrCol);
+
+    Ui::DrawStatTile(buf, lx + gW + 8,      gy, gW, gH, "SPEED",    spdStr, String(tracked.state.trueTrack, 0) + "° " + AviationCatalog::BearingToCardinal(tracked.state.trueTrack), theme, FONT_LG);
+    Ui::DrawStatTile(buf, lx + (gW + 8)*2,  gy, gW, gH, "DISTANCE", distStr, AviationCatalog::BearingToCardinal(brgDeg), theme, FONT_LG);
+
+    // Bottom status bar on main ticket
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(theme.textMuted);
+    String remInfo = (progressPct >= 0.0f && remKm > 0.0f)
+                   ? (String(progressPct, 0) + "% complete · " + String(ConvertDistance(remKm), 0) + " " + DistUnit() + " remaining")
+                   : "Tap left/right to browse overhead flights";
+    buf.drawString(remInfo, lx, by + bh - 26);
+
+    // Right tear-off stub details + barcode
+    const int sx = stubX + 18;
+    const int sw = (bx + bw - 16) - sx;
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(theme.textMuted);
+    buf.drawString("ROUTE", sx, by + 80);
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(theme.textAccent);
+    buf.drawString(depCode + " → " + arrCode, sx, by + 96);
+
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(theme.textMuted);
+    buf.drawString("GATE / ZONE", sx, by + 136);
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(theme.textPrimary);
+    buf.drawString(distStr + " " + AviationCatalog::BearingToCardinal(brgDeg), sx, by + 152);
+
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(theme.textMuted);
+    buf.drawString("ALT / SPD", sx, by + 188);
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(theme.textPrimary);
+    buf.drawString(altStr + " · " + spdStr, sx, by + 204);
+
+    // Decorative vector barcode along bottom of stub
+    const int barTop = by + 248;
+    const int barH = bh - (barTop - by) - 24;
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < selectedIcao.length(); ++i) hash = (hash ^ (uint8_t)selectedIcao[i]) * 16777619u;
+    int cx = sx;
+    while (cx < sx + sw - 4) {
+        int w = 1 + (hash & 3);
+        int gap = 2 + ((hash >> 2) & 2);
+        if ((hash >> 4) & 1) {
+            buf.fillRect(cx, barTop, w, barH, theme.textPrimary);
+        }
+        cx += w + gap;
+        hash = hash * 1664525u + 1013904223u;
+    }
+}
+
+void AircraftManager::DrawAmbientClockView(LGFX_Sprite& buf, const ThemePalette& theme)
+{
+    const int bx = 8, by = 8, bw = 784, bh = 418;
+    Ui::DrawCard(buf, bx, by, bw, bh, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
+
+    // Top subtle header strip
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(theme.textSecondary);
+    buf.drawString(Ui::Ellipsize(buf, giftTitle, 320, "clock-title"), bx + 20, by + 18);
+
+    auto list = GetSortedActiveFlights();
+    String statPill = String(list.size()) + " AIRBORNE · " + String(stats.totalUniqueSeen) + " SPOTTED";
+    Ui::DrawPill(buf, bx + bw - 210, by + 14, 24, statPill, theme.bgSecondary, theme.borderSecondary, theme.textAccent, 194);
+
+    time_t nowUtc = time(nullptr);
+    char timeBuf[24] = "--:--";
+    char ampmBuf[8] = "";
+    char dateBuf[48] = "Syncing clock...";
+    char utcBuf[24] = "UTC --:--";
+
+    if (nowUtc > 1700000000) {
+        time_t localT = nowUtc + (tzOffsetMinutes * 60);
+        struct tm tmbuf, utcbuf;
+        gmtime_r(&localT, &tmbuf);
+        gmtime_r(&nowUtc, &utcbuf);
+        if (use24HourClock) {
+            strftime(timeBuf, sizeof(timeBuf), "%H:%M", &tmbuf);
+        } else {
+            strftime(timeBuf, sizeof(timeBuf), "%I:%M", &tmbuf);
+            strftime(ampmBuf, sizeof(ampmBuf), "%p", &tmbuf);
+        }
+        strftime(dateBuf, sizeof(dateBuf), "%A, %d %B %Y", &tmbuf);
+        strftime(utcBuf, sizeof(utcBuf), "ZULU %H:%M UTC", &utcbuf);
+    }
+
+    // Smooth anti-aliased 96px B612 typography
+    Ui::SetFont(buf, FONT_CLOCK);
+    buf.setTextSize(1);
+    buf.setTextColor(theme.textPrimary);
+    const int clockY = by + 72;
+    const int clockCenterX = bx + bw / 2 - (ampmBuf[0] ? 26 : 0);
+    const int timeW = static_cast<int>(buf.textWidth(timeBuf));
+    buf.drawCentreString(timeBuf, clockCenterX, clockY);
+    if (ampmBuf[0]) {
+        Ui::SetFont(buf, FONT_LG);
+        buf.setTextColor(theme.textAccent);
+        buf.drawString(ampmBuf, clockCenterX + timeW / 2 + 10, clockY + 18);
+    }
+
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(theme.textSecondary);
+    buf.drawCentreString(dateBuf, bx + bw / 2, by + 194);
+
+    Ui::DrawPill(buf, bx + bw / 2 - 74, by + 228, 24, utcBuf, theme.bgSecondary, theme.borderSecondary, theme.textMuted, 148);
+
+    // Bottom Nearest Overhead Flight Strip (y = 302 .. 410)
+    const int sy = by + 294;
+    const int sh = 108;
+    Ui::DrawCard(buf, bx + 18, sy, bw - 36, sh, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
+
+    if (!HasLocationConfigured()) {
+        Ui::SetFont(buf, FONT_MD);
+        buf.setTextColor(theme.textWarning);
+        buf.drawCentreString("Set home location to show nearest flights overhead", bx + bw / 2, sy + 42);
+        return;
+    }
+
+    if (list.empty()) {
+        Ui::SetFont(buf, FONT_MD);
+        buf.setTextColor(theme.textMuted);
+        buf.drawCentreString("Quiet skies — no aircraft currently in range", bx + bw / 2, sy + 42);
+        return;
+    }
+
+    const auto& topItem = list[0];
+    auto tIt = trackedAircraft.find(topItem.icao);
+    if (tIt == trackedAircraft.end()) return;
+    const TrackedAircraft& tr = tIt->second;
+
+    AirlineInfo airline = AviationCatalog::LookupAirlineInfo(tr.state.callsign, tr.state.operatorName);
+    AircraftTypeInfo typeInfo = AviationCatalog::LookupAircraftType(tr.state.typeCode, tr.state.typeDescription, tr.state.emitterCategory);
+    mediaCache.DrawCarrierBadge(buf, bx + 34, sy + 24, 84, 42, airline, theme);
+
+    String callStr = !tr.state.callsign.isEmpty() ? tr.state.callsign : topItem.icao;
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(theme.textPrimary);
+    buf.drawString(callStr, bx + 134, sy + 16);
+
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(theme.textSecondary);
+    buf.drawString(Ui::Ellipsize(buf, ShortAirlineName(airline.name) + " · " + FriendlyTypeName(typeInfo), 300, "clock-ac"), bx + 134, sy + 46);
+
+    String routeStr = "Nearest overhead (tap for poster)";
+    auto rIt = flightDetailCache.find(topItem.icao);
+    if (rIt != flightDetailCache.end() && rIt->second.loaded) {
+        String dep = !rIt->second.departureAirport.isEmpty() ? rIt->second.departureAirport : "---";
+        String arr = !rIt->second.arrivalAirport.isEmpty() ? rIt->second.arrivalAirport : "---";
+        routeStr = dep + " → " + arr;
+        if (!rIt->second.departureCity.isEmpty() || !rIt->second.arrivalCity.isEmpty()) {
+            routeStr += "  (" + rIt->second.departureCity + " to " + rIt->second.arrivalCity + ")";
+        }
+    }
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(theme.textAccent);
+    buf.drawString(Ui::Ellipsize(buf, routeStr, 350, "clock-route"), bx + 134, sy + 74);
+
+    // Right side telemetry
+    String altStr = FormatAltCompact(tr.state.baroAltitude, units, tr.state.onGround);
+    String distStr = String(ConvertDistance(topItem.distKm), topItem.distKm < 10.0f ? 1 : 0) + " " + DistUnit() + " " + AviationCatalog::BearingToCardinal(topItem.bearingDeg);
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(theme.textAccent);
+    buf.drawRightString(distStr, bx + bw - 34, sy + 18);
+
+    int vrDir = (std::abs(tr.state.verticalRate) > 0.6f) ? (tr.state.verticalRate > 0 ? 1 : -1) : 0;
+    uint32_t vrCol = (vrDir > 0) ? theme.textAccent : ((vrDir < 0) ? theme.textWarning : theme.textMuted);
+    Ui::DrawVerticalArrow(buf, bx + bw - 42, sy + 56, vrDir, vrCol);
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(theme.textPrimary);
+    buf.drawRightString(altStr, bx + bw - 56, sy + 48);
 }
 
 void AircraftManager::DrawStatsModal(LGFX_Sprite& buf, const ThemePalette& theme) const
 {
-    const int mx = 90, my = 36, mw = 620, mh = 376;
+    const int mx = 90, my = 28, mw = 620, mh = 376;
 
-    // Shadow border & card background
-    buf.fillRoundRect(mx + 4, my + 4, mw, mh, 10, lgfx::color888(0, 0, 0));
-    buf.fillRoundRect(mx, my, mw, mh, 10, theme.bgCard);
-    buf.drawRoundRect(mx, my, mw, mh, 10, theme.borderPrimary);
+    // Shadow & card background
+    buf.fillRoundRect(mx + 4, my + 4, mw, mh, Ui::RAD_MD, lgfx::color888(0, 0, 0));
+    Ui::DrawCard(buf, mx, my, mw, mh, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
 
-    buf.fillRoundRect(mx + 2, my + 2, mw - 4, 46, 8, theme.bgHeader);
-    UseFont(buf, 4);
-    buf.setTextColor(theme.isLight ? lgfx::color888(255, 255, 255) : theme.textPrimary);
+    buf.fillRoundRect(mx + 2, my + 2, mw - 4, 46, Ui::RAD_MD - 2, theme.bgHeader);
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(Ui::HeaderTextPrimary(theme));
     buf.drawString("SKY SPOTTER LOG & RECORDS", mx + 18, my + 12);
 
-    UseFont(buf, 2);
-    buf.setTextColor(theme.textAccent);
-    buf.drawRightString("TAP TO CLOSE", mx + mw - 18, my + 16);
+    buf.fillRoundRect(mx + mw - 40, my + 11, 28, 28, 6, Ui::Blend(theme.bgHeader, theme.bgSecondary, 140));
+    buf.drawRoundRect(mx + mw - 40, my + 11, 28, 28, 6, theme.borderSecondary);
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(Ui::HeaderTextSecondary(theme));
+    buf.drawCentreString("×", mx + mw - 26, my + 15);
 
     // 4 Record Cards across the top
     const int cardY = my + 60;
@@ -1332,17 +2069,17 @@ void AircraftManager::DrawStatsModal(LGFX_Sprite& buf, const ThemePalette& theme
 
     auto drawRecordCard = [&](int idx, const char* title, const String& bigVal, const String& sub) {
         int cx = mx + 18 + idx * (cardW + 8);
-        buf.fillRoundRect(cx, cardY, cardW, cardH, 6, theme.bgSecondary);
-        buf.drawRoundRect(cx, cardY, cardW, cardH, 6, theme.borderSecondary);
-        UseFont(buf, 1);
+        Ui::DrawCard(buf, cx, cardY, cardW, cardH, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
+        Ui::SetFont(buf, FONT_XS);
         buf.setTextColor(theme.textMuted);
         buf.drawString(title, cx + 8, cardY + 8);
-        UseFont(buf, 4);
+        const Ui::FontRole valRoles[3] = { FONT_LG, FONT_MONO, FONT_MD };
+        String fitVal = Ui::FitText(buf, bigVal, cardW - 16, valRoles, 3, "stats-val");
         buf.setTextColor(theme.textAccent);
-        buf.drawString(TruncateToWidth(buf, bigVal, cardW - 14), cx + 8, cardY + 26);
-        UseFont(buf, 2);
+        buf.drawString(fitVal, cx + 8, cardY + 26);
+        Ui::SetFont(buf, FONT_XS);
         buf.setTextColor(theme.textPrimary);
-        buf.drawString(TruncateToWidth(buf, sub, cardW - 14), cx + 8, cardY + 58);
+        buf.drawString(Ui::Ellipsize(buf, sub, cardW - 16, "stats-sub"), cx + 8, cardY + 58);
     };
 
     drawRecordCard(0, "TOTAL SPOTTED", String(stats.totalUniqueSeen), String(GetSortedActiveFlights().size()) + " active now");
@@ -1364,44 +2101,120 @@ void AircraftManager::DrawStatsModal(LGFX_Sprite& buf, const ThemePalette& theme
 
     // Rare Catches & Notable Aircraft section
     int ry = cardY + cardH + 16;
-    UseFont(buf, 2);
+    Ui::SetFont(buf, FONT_SM);
     buf.setTextColor(theme.textPrimary);
     buf.drawString("NOTABLE & RARE CATCHES (SUPERJUMBOS, HELICOPTERS, MILITARY)", mx + 18, ry);
     ry += 24;
 
     if (stats.rareCatches.empty()) {
-        buf.fillRoundRect(mx + 18, ry, mw - 36, 130, 6, theme.bgSecondary);
-        buf.drawRoundRect(mx + 18, ry, mw - 36, 130, 6, theme.borderSecondary);
-        UseFont(buf, 2);
+        Ui::DrawCard(buf, mx + 18, ry, mw - 36, 130, theme.bgSecondary, theme.borderSecondary, Ui::RAD_SM);
+        Ui::SetFont(buf, FONT_MD);
         buf.setTextColor(theme.textMuted);
-        buf.drawCentreString("No rare catches logged yet this session.", mx + mw / 2, ry + 42);
-        UseFont(buf, 1);
-        buf.drawCentreString("Keep watching for Airbus A380s, Boeing 747s, Helicopters, and Military flights!", mx + mw / 2, ry + 70);
+        buf.drawCentreString("No rare catches logged yet this session.", mx + mw / 2, ry + 40);
+        Ui::SetFont(buf, FONT_XS);
+        buf.drawCentreString("Watch for Airbus A380s, Boeing 747s, Helicopters & Military flights!", mx + mw / 2, ry + 72);
     } else {
         for (size_t i = 0; i < min((size_t)4, stats.rareCatches.size()); ++i) {
             const auto& rc = stats.rareCatches[i];
             int itemY = ry + i * 36;
-            buf.fillRoundRect(mx + 18, itemY, mw - 36, 32, 4, theme.bgSecondary);
-            buf.drawRoundRect(mx + 18, itemY, mw - 36, 32, 4, theme.borderSecondary);
+            Ui::DrawCard(buf, mx + 18, itemY, mw - 36, 32, theme.bgSecondary, theme.borderSecondary, 4);
 
             buf.fillRoundRect(mx + 24, itemY + 6, 92, 20, 3, theme.textWarning);
-            UseFont(buf, 1);
+            Ui::SetFont(buf, FONT_XS);
             buf.setTextColor(lgfx::color888(15, 15, 20));
-            buf.drawCentreString(rc.badge, mx + 70, itemY + 12);
+            buf.drawCentreString(Ui::Ellipsize(buf, rc.badge, 86, "stats-badge"), mx + 70, itemY + 10);
 
-            UseFont(buf, 2);
+            Ui::SetFont(buf, FONT_SM);
             buf.setTextColor(theme.textPrimary);
-            buf.drawString(rc.callsign, mx + 126, itemY + 8);
+            buf.drawString(Ui::Ellipsize(buf, rc.callsign, 92, "stats-call"), mx + 126, itemY + 8);
 
             buf.setTextColor(theme.textSecondary);
-            buf.drawString(rc.typeName, mx + 225, itemY + 8);
+            buf.drawString(Ui::Ellipsize(buf, rc.typeName, 210, "stats-type"), mx + 225, itemY + 8);
 
             buf.setTextColor(theme.textAccent);
-            buf.drawRightString(String(ConvertDistance(rc.distKm), 1) + " " + DistUnit(), mx + mw - 28, itemY + 8);
+            buf.drawRightString(String(ConvertDistance(rc.distKm), 1) + " " + DistUnit(), mx + mw - 46, itemY + 8);
+            buf.drawRightString("›", mx + mw - 26, itemY + 8);
         }
-    }
 
-    UseFont(buf, 1);
+        Ui::SetFont(buf, FONT_XS);
+        buf.setTextColor(theme.textMuted);
+        buf.drawCentreString("Tap any notable flight for poster", mx + mw / 2, my + mh - 20);
+    }
+}
+
+void AircraftManager::DrawWifiModal(LGFX_Sprite& buf, const ThemePalette& theme) const
+{
+    const int mx = 110, my = 46, mw = 580, mh = 344;
+
+    buf.fillRoundRect(mx + 4, my + 4, mw, mh, Ui::RAD_MD, lgfx::color888(0, 0, 0));
+    Ui::DrawCard(buf, mx, my, mw, mh, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
+
+    buf.fillRoundRect(mx + 2, my + 2, mw - 4, 46, Ui::RAD_MD - 2, theme.bgHeader);
+    Ui::SetFont(buf, FONT_LG);
+    buf.setTextColor(Ui::HeaderTextPrimary(theme));
+    buf.drawString("PHONE REMOTE & WI-FI", mx + 18, my + 12);
+
+    buf.fillRoundRect(mx + mw - 40, my + 11, 28, 28, 6, Ui::Blend(theme.bgHeader, theme.bgSecondary, 140));
+    buf.drawRoundRect(mx + mw - 40, my + 11, 28, 28, 6, theme.borderSecondary);
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(Ui::HeaderTextSecondary(theme));
+    buf.drawCentreString("×", mx + mw - 26, my + 15);
+
+    const bool connected = (WiFi.status() == WL_CONNECTED);
+    String ipStr = connected ? WiFi.localIP().toString() : "microradar.local";
+    String qrUrl = "http://" + ipStr + "/";
+
+    // Left: Scannable QR code
+    const int qrSize = 180;
+    const int qrX = mx + 26;
+    const int qrY = my + 74;
+    buf.fillRoundRect(qrX - 10, qrY - 10, qrSize + 20, qrSize + 20, 8, lgfx::color888(255, 255, 255));
+    buf.qrcode(qrUrl, qrX, qrY, qrSize, 3);
+
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(theme.textMuted);
+    buf.drawCentreString("Scan with phone camera", qrX + qrSize / 2, qrY + qrSize + 18);
+
+    // Right: Connection details & two-tap Wi-Fi reset
+    const int tx = mx + 236;
+    const int tw = mw - 258;
+    int ty = my + 66;
+
+    Ui::SetFont(buf, FONT_MD);
+    buf.setTextColor(theme.textAccent);
+    buf.drawString("http://microradar.local", tx, ty);
+    ty += 24;
+
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(theme.textPrimary);
+    buf.drawString("IP Address: " + ipStr, tx, ty);
+    ty += 22;
+
+    String ssid = connected ? WiFi.SSID() : "Disconnected";
+    int32_t rssi = WiFi.RSSI();
+    String sigStr = !connected ? "Reconnecting..."
+                  : (rssi >= -60) ? "Excellent"
+                  : (rssi >= -70) ? "Good"
+                  : (rssi >= -80) ? "Fair" : "Weak";
+    buf.setTextColor(theme.textSecondary);
+    buf.drawString(Ui::Ellipsize(buf, "Wi-Fi: " + ssid + " (" + sigStr + ")", tw, "wifi-ssid"), tx, ty);
+    ty += 28;
+
+    Ui::SetFont(buf, FONT_XS);
+    buf.setTextColor(theme.textMuted);
+    DrawWrappedText(buf, tx, ty, "Use your phone on the same Wi-Fi to change location, switch themes, pin flights, or set night hours.", tw, 15, 4);
+
+    // Safe two-tap Reset Wi-Fi button
+    const int btnY = my + mh - 60;
+    const int btnH = 40;
+    const bool confirming = (millis() < wifiResetConfirmUntilMs);
+    uint32_t btnBg = confirming ? theme.textWarning : theme.buttonBg;
+    uint32_t btnBd = confirming ? theme.textWarning : theme.buttonBorder;
+    uint32_t btnFg = confirming ? lgfx::color888(15, 15, 20) : theme.buttonText;
+    Ui::DrawCard(buf, tx, btnY, tw, btnH, btnBg, btnBd, Ui::RAD_SM);
+    Ui::SetFont(buf, FONT_SM);
+    buf.setTextColor(btnFg);
+    buf.drawCentreString(confirming ? "TAP AGAIN TO CONFIRM WI-FI RESET" : "RESET WI-FI SETUP", tx + tw / 2, btnY + 12);
 }
 
 String AircraftManager::HitTestAircraft(int tapX, int tapY) const
@@ -1602,14 +2415,22 @@ bool AircraftManager::FetchFlightDetailHexdb(const String& callsign, FlightDetai
     String depIata = origin["iata"] | "";
     String depIcao = origin["icao"] | "";
     String depName = origin["name"] | "";
+    double depLat  = origin["latitude"] | (origin["lat"] | 0.0);
+    double depLon  = origin["longitude"] | (origin["lon"] | 0.0);
     String arrIata = dest["iata"] | "";
     String arrIcao = dest["icao"] | "";
     String arrName = dest["name"] | "";
+    double arrLat  = dest["latitude"] | (dest["lat"] | 0.0);
+    double arrLon  = dest["longitude"] | (dest["lon"] | 0.0);
 
     detail.departureAirport = !depIata.isEmpty() ? depIata : depIcao;
     detail.departureAirportFull = depName;
+    detail.depLat = depLat;
+    detail.depLon = depLon;
     detail.arrivalAirport = !arrIata.isEmpty() ? arrIata : arrIcao;
     detail.arrivalAirportFull = arrName;
+    detail.arrLat = arrLat;
+    detail.arrLon = arrLon;
 
     if (detail.departureAirport.isEmpty() && detail.arrivalAirport.isEmpty()) {
         return false;
@@ -1621,6 +2442,51 @@ bool AircraftManager::FetchFlightDetailHexdb(const String& callsign, FlightDetai
     return true;
 }
 
+static bool IsRoutePlausibleForPosition(
+    const AircraftManager::FlightDetail& d,
+    float curLat, float curLon,
+    float trueTrack, float velocityMps,
+    float altM, float vRateMps)
+{
+    if (!d.loaded) return true;
+    if ((d.depLat == 0.0f && d.depLon == 0.0f) || (d.arrLat == 0.0f && d.arrLon == 0.0f)) return true;
+    if (curLat == 0.0f && curLon == 0.0f) return true;
+
+    const float routeKm = AviationCatalog::ComputeDistanceKm(d.depLat, d.depLon, d.arrLat, d.arrLon);
+    const float fromDep = AviationCatalog::ComputeDistanceKm(d.depLat, d.depLon, curLat, curLon);
+    const float toArr   = AviationCatalog::ComputeDistanceKm(curLat, curLon, d.arrLat, d.arrLon);
+    const float maxDetourKm = max(routeKm * 1.25f + 150.0f, 350.0f);
+    if ((fromDep + toArr) > maxDetourKm) return false;
+
+    // Low-altitude climb/approach (< 6,500 ft) > 65 km from both endpoints belongs to a local airport
+    if (altM > 0.0f && altM < 2000.0f && fabsf(vRateMps) > 1.5f && fromDep > 65.0f && toArr > 65.0f) {
+        return false;
+    }
+
+    // If well clear of departure and destination, reject routes flying >95 deg away from destination
+    if (fromDep > 35.0f && toArr > 60.0f && velocityMps > 40.0f) {
+        const float brgToArr = AviationCatalog::ComputeBearingDeg(curLat, curLon, d.arrLat, d.arrLon);
+        float diff = fabsf(fmodf(trueTrack - brgToArr + 540.0f, 360.0f) - 180.0f);
+        if (diff > 95.0f) return false;
+    }
+    return true;
+}
+
+static void ClearRouteFields(AircraftManager::FlightDetail& d)
+{
+    d.departureAirport = "";
+    d.arrivalAirport = "";
+    d.departureAirportFull = "";
+    d.arrivalAirportFull = "";
+    d.departureCity = "";
+    d.arrivalCity = "";
+    d.depLat = 0.0f;
+    d.depLon = 0.0f;
+    d.arrLat = 0.0f;
+    d.arrLon = 0.0f;
+    d.loaded = false;
+}
+
 void AircraftManager::RequestFlightDetail(const String& icao, bool allowAirlabs, int prio)
 {
     auto trackedIt = trackedAircraft.find(icao);
@@ -1629,13 +2495,32 @@ void AircraftManager::RequestFlightDetail(const String& icao, bool allowAirlabs,
     String callsign = trackedIt->second.state.callsign;
     callsign.trim();
     const bool needAirframe = trackedIt->second.state.typeCode.isEmpty() || trackedIt->second.state.registration.isEmpty();
+    const float curLat = trackedIt->second.state.latitude;
+    const float curLon = trackedIt->second.state.longitude;
+    const float curTrack = trackedIt->second.state.trueTrack;
+    const float curVel = trackedIt->second.state.velocity;
+    const float curAlt = trackedIt->second.state.baroAltitude;
+    const float curVRate = trackedIt->second.state.verticalRate;
     const String airlabsKey = allowAirlabs ? configServer.GetStoredString("airlabs-key") : String("");
 
-    net.Submit("detail:" + icao, [this, icao, callsign, needAirframe, airlabsKey]() {
+    net.Submit("detail:" + icao, [this, icao, callsign, needAirframe, curLat, curLon, curTrack, curVel, curAlt, curVRate, airlabsKey]() {
         FlightDetail d;
+        bool adsbdbRejected = false;
         if (!callsign.isEmpty() || needAirframe) {
-            if (!FetchFlightDetailAdsbdb(callsign, icao, needAirframe, d) && !callsign.isEmpty()) {
+            FetchFlightDetailAdsbdb(callsign, icao, needAirframe, d);
+            if (d.loaded && !IsRoutePlausibleForPosition(d, curLat, curLon, curTrack, curVel, curAlt, curVRate)) {
+                Serial.printf("[ROUTE] Rejected implausible adsbdb route %s: %s -> %s\n",
+                    callsign.c_str(), d.departureAirport.c_str(), d.arrivalAirport.c_str());
+                ClearRouteFields(d);
+                adsbdbRejected = true;
+            }
+            if (!d.loaded && !adsbdbRejected && !callsign.isEmpty()) {
                 FetchFlightDetailHexdb(callsign, d);
+                if (d.loaded && !IsRoutePlausibleForPosition(d, curLat, curLon, curTrack, curVel, curAlt, curVRate)) {
+                    Serial.printf("[ROUTE] Rejected implausible hexdb route %s: %s -> %s\n",
+                        callsign.c_str(), d.departureAirport.c_str(), d.arrivalAirport.c_str());
+                    ClearRouteFields(d);
+                }
             }
         }
         if (!d.loaded && !airlabsKey.isEmpty()) {
@@ -1720,13 +2605,20 @@ void AircraftManager::ApplyNetworkResults()
         auto tIt = trackedAircraft.find(icao);
         if (tIt == trackedAircraft.end()) continue; // aircraft left while we were looking it up
         auto& st = tIt->second.state;
-        if (st.registration.isEmpty() && !d.afReg.isEmpty()) st.registration = d.afReg;
+        const bool gotNewReg = st.registration.isEmpty() && !d.afReg.isEmpty();
+        if (gotNewReg) st.registration = d.afReg;
         if (st.typeCode.isEmpty() && !d.afType.isEmpty()) st.typeCode = d.afType;
         if (st.typeDescription.isEmpty() && !d.afTypeDesc.isEmpty()) st.typeDescription = d.afTypeDesc;
         if (st.operatorName.isEmpty() && !d.afOwner.isEmpty()) st.operatorName = d.afOwner;
 
         flightDetailCache[icao] = d;
-        if (icao == selectedIcao) selectedDetail = d;
+        if (icao == selectedIcao) {
+            selectedDetail = d;
+            if (gotNewReg) {
+                AircraftTypeInfo ti = AviationCatalog::LookupAircraftType(st.typeCode, st.typeDescription, st.emitterCategory);
+                mediaCache.RequestAircraftPhoto(icao, st.registration, NetWorker::PRIO_VISIBLE, ti.code, ti.fullName);
+            }
+        }
         dataVersion++;
     }
 }
@@ -1742,9 +2634,16 @@ void AircraftManager::SelectFlight(const String& icao24)
 
     // Pre-request aircraft photo and carrier logo into PSRAM queue
     auto it = trackedAircraft.find(icao24);
-    if (it != trackedAircraft.end()) {
-        mediaCache.RequestAircraftPhoto(icao24, it->second.state.registration);
-        AirlineInfo airline = AviationCatalog::LookupAirlineInfo(it->second.state.callsign, it->second.state.operatorName);
+    const Aircraft* acPtr = (it != trackedAircraft.end()) ? &it->second.state : nullptr;
+    if (!acPtr) {
+        if (const RareCatchEntry* rc = FindRareCatch(icao24)) {
+            if (!rc->snapshot.icao24.isEmpty()) acPtr = &rc->snapshot;
+        }
+    }
+    if (acPtr) {
+        AircraftTypeInfo ti = AviationCatalog::LookupAircraftType(acPtr->typeCode, acPtr->typeDescription, acPtr->emitterCategory);
+        mediaCache.RequestAircraftPhoto(icao24, acPtr->registration, NetWorker::PRIO_VISIBLE, ti.code, ti.fullName);
+        AirlineInfo airline = AviationCatalog::LookupAirlineInfo(acPtr->callsign, acPtr->operatorName);
         if (airline.matched) {
             mediaCache.RequestCarrierLogo(airline.iata);
         }
@@ -1823,28 +2722,52 @@ bool AircraftManager::ParseAdsbLolAircraftObj(JsonVariant v, Aircraft& ac) const
     return true;
 }
 
+static std::atomic<unsigned long> s_adsbLolCooldownUntilMs{0};
+
 bool AircraftManager::FetchAreaAdsbLol(std::vector<Aircraft>& out)
 {
     if (!HasLocationConfigured()) return false;
 
     int distNm = std::max(1, std::min(250, static_cast<int>(std::ceil(rad * 60.0 * 1.42))));
     char url[160];
-    snprintf(url, sizeof(url), "https://api.adsb.lol/v2/lat/%.6f/lon/%.6f/dist/%d", lat, lon, distNm);
+    HttpResult result;
+    const unsigned long now = millis();
+    const bool inCooldown = (long)(now - s_adsbLolCooldownUntilMs.load()) < 0;
 
-    HttpResult result = http.Get(url);
-    if (!result.success || result.statusCode != 200) {
-        Serial.printf("[WARN] adsb.lol HTTP %d: %s\n", result.statusCode, result.errorMessage.c_str());
-        return false;
+    if (!inCooldown) {
+        snprintf(url, sizeof(url), "https://api.adsb.lol/v2/lat/%.6f/lon/%.6f/dist/%d", lat, lon, distNm);
+        result = http.Get(url);
+        if (result.statusCode == 429) {
+            s_adsbLolCooldownUntilMs.store(now + 60000UL);
+            Serial.println("[WARN] adsb.lol HTTP 429; cooling down 60s and falling back to adsb.fi");
+        } else if (!result.success || result.statusCode != 200) {
+            Serial.printf("[WARN] adsb.lol HTTP %d: %s; trying adsb.fi\n", result.statusCode, result.errorMessage.c_str());
+        }
+    }
+
+    if (inCooldown || !result.success || result.statusCode != 200) {
+        snprintf(url, sizeof(url), "https://opendata.adsb.fi/api/v2/lat/%.6f/lon/%.6f/dist/%d", lat, lon, distNm);
+        result = http.Get(url);
+        if (!result.success || result.statusCode != 200) {
+            Serial.printf("[WARN] adsb.fi HTTP %d: %s; trying airplanes.live\n", result.statusCode, result.errorMessage.c_str());
+            snprintf(url, sizeof(url), "https://api.airplanes.live/v2/point/%.6f/%.6f/%d", lat, lon, distNm);
+            result = http.Get(url);
+            if (!result.success || result.statusCode != 200) {
+                Serial.printf("[WARN] airplanes.live HTTP %d: %s\n", result.statusCode, result.errorMessage.c_str());
+                return false;
+            }
+        }
     }
 
     JsonDocument doc;
     DeserializationError parseError = deserializeJson(doc, result.response);
     if (parseError) {
-        Serial.printf("[WARN] adsb.lol JSON parse failed: %s\n", parseError.c_str());
+        Serial.printf("[WARN] ADS-B JSON parse failed: %s\n", parseError.c_str());
         return false;
     }
 
     JsonArray acArray = doc["ac"];
+    if (acArray.isNull()) acArray = doc["aircraft"];
     if (acArray.isNull()) return false;
 
     out.reserve(acArray.size());
@@ -1862,12 +2785,20 @@ bool AircraftManager::FetchPinnedFlightAdsbLol(const String& pinnedQuery, Aircra
     // Runs on the NetWorker task
     if (pinnedQuery.isEmpty()) return false;
 
-    auto tryEndpoint = [&](const String& endpointUrl, Aircraft& outAc) -> bool {
-        HttpResult res = http.Get(endpointUrl);
+    const bool useAdsbFi = (long)(millis() - s_adsbLolCooldownUntilMs.load()) < 0;
+    const String base = useAdsbFi ? "https://opendata.adsb.fi/api/v2" : "https://api.adsb.lol/v2";
+
+    auto tryEndpoint = [&](const String& path, Aircraft& outAc) -> bool {
+        HttpResult res = http.Get(base + path);
+        if (res.statusCode == 429 && !useAdsbFi) {
+            s_adsbLolCooldownUntilMs.store(millis() + 60000UL);
+            res = http.Get("https://opendata.adsb.fi/api/v2" + path);
+        }
         if (!res.success || res.statusCode != 200) return false;
         JsonDocument doc;
         if (deserializeJson(doc, res.response)) return false;
         JsonArray arr = doc["ac"];
+        if (arr.isNull()) arr = doc["aircraft"];
         if (arr.isNull() || arr.size() == 0) return false;
         return ParseAdsbLolAircraftObj(arr[0], outAc);
     };
@@ -1876,7 +2807,7 @@ bool AircraftManager::FetchPinnedFlightAdsbLol(const String& pinnedQuery, Aircra
     bool found = false;
 
     // 1. Try direct callsign lookup
-    found = tryEndpoint("https://api.adsb.lol/v2/callsign/" + pinnedQuery, pinnedAc);
+    found = tryEndpoint("/callsign/" + pinnedQuery, pinnedAc);
 
     // 2. If user typed 2-letter IATA flight number (e.g. "BA117"), convert to 3-letter ICAO ("BAW117")
     if (!found && pinnedQuery.length() >= 3 && isAlpha(pinnedQuery.charAt(0)) && isAlpha(pinnedQuery.charAt(1)) && isDigit(pinnedQuery.charAt(2))) {
@@ -1886,7 +2817,7 @@ bool AircraftManager::FetchPinnedFlightAdsbLol(const String& pinnedQuery, Aircra
         for (int i = 0; i < count; ++i) {
             if (iata2 == AviationCatalog::AIRLINES[i].iata) {
                 String icaoCall = String(AviationCatalog::AIRLINES[i].icao) + digits;
-                if (tryEndpoint("https://api.adsb.lol/v2/callsign/" + icaoCall, pinnedAc)) {
+                if (tryEndpoint("/callsign/" + icaoCall, pinnedAc)) {
                     found = true;
                     break;
                 }
@@ -1896,14 +2827,14 @@ bool AircraftManager::FetchPinnedFlightAdsbLol(const String& pinnedQuery, Aircra
 
     // 3. Try registration lookup (e.g. "G-XWBA" or "N12345")
     if (!found) {
-        found = tryEndpoint("https://api.adsb.lol/v2/reg/" + pinnedQuery, pinnedAc);
+        found = tryEndpoint("/reg/" + pinnedQuery, pinnedAc);
     }
 
     // 4. Try 6-char ICAO hex lookup
     if (!found && pinnedQuery.length() == 6) {
         String hexLower = pinnedQuery;
         hexLower.toLowerCase();
-        found = tryEndpoint("https://api.adsb.lol/v2/hex/" + hexLower, pinnedAc);
+        found = tryEndpoint("/hex/" + hexLower, pinnedAc);
     }
 
     if (!found) {
@@ -1972,8 +2903,10 @@ void AircraftManager::UpdateSpotterStats(const Aircraft& ac)
 
     if (typeInfo.isRareCatch || isEmergency) {
         bool alreadyLogged = false;
-        for (const auto& existing : stats.rareCatches) {
+        for (auto& existing : stats.rareCatches) {
             if (existing.icao24 == ac.icao24) {
+                existing.snapshot = ac;
+                if (distKm < 99999.0f) existing.distKm = distKm;
                 alreadyLogged = true;
                 break;
             }
@@ -1986,6 +2919,7 @@ void AircraftManager::UpdateSpotterStats(const Aircraft& ac)
             entry.typeName = typeInfo.fullName;
             entry.badge = isEmergency ? ("SQK " + ac.squawk) : typeInfo.rareBadge;
             entry.distKm = (distKm < 99999.0f) ? distKm : 0.0f;
+            entry.snapshot = ac;
             stats.rareCatches.insert(stats.rareCatches.begin(), entry);
             if (stats.rareCatches.size() > 8) {
                 stats.rareCatches.pop_back();
@@ -2036,10 +2970,13 @@ void AircraftManager::Update()
 {
     unsigned long now = millis();
 
-    // Auto-cycle display views if enabled
-    if (autoCycleViews && !statsModalOpen && (now - lastViewCycleMs >= 25000)) {
+    // Auto-cycle display views if enabled (rotates flight-focused views, skips CLOCK)
+    if (autoCycleViews && !statsModalOpen && !wifiModalOpen && (now - lastViewCycleMs >= 25000)) {
         lastViewCycleMs = now;
         int next = (static_cast<int>(viewMode) + 1) % VIEW_COUNT;
+        if (static_cast<DisplayViewMode>(next) == VIEW_AMBIENT_CLOCK) {
+            next = (next + 1) % VIEW_COUNT;
+        }
         viewMode = static_cast<DisplayViewMode>(next);
         dataVersion++;
     }
@@ -2128,8 +3065,9 @@ bool AircraftManager::IsAircraftVisible(const TrackedAircraft& tracked) const
     if (tracked.state.onGround) return false;
     auto [predLat, predLon] = tracked.GetDisplayPosition();
     auto [x, y] = ProjectCoordinateToScreen(predLat, predLon);
-    return x >= RADAR_X && x < RADAR_X + RADAR_SIZE &&
-           y >= RADAR_Y && y < RADAR_Y + RADAR_SIZE;
+    const int dx = x - RADAR_CENTRE_X;
+    const int dy = y - RADAR_CENTRE_Y;
+    return dx * dx + dy * dy <= RADAR_RADIUS * RADAR_RADIUS;
 }
 
 void AircraftManager::NoteInteraction(unsigned long now)
@@ -2151,7 +3089,10 @@ void AircraftManager::PrefetchNextInRotation(unsigned long now)
             if (cached == flightDetailCache.end() || !cached->second.attempted) {
                 RequestFlightDetail(next->first, false, NetWorker::PRIO_PREFETCH);
             }
-            mediaCache.RequestAircraftPhoto(next->first, next->second.state.registration, NetWorker::PRIO_PREFETCH);
+            AircraftTypeInfo ti = AviationCatalog::LookupAircraftType(
+                next->second.state.typeCode, next->second.state.typeDescription, next->second.state.emitterCategory);
+            mediaCache.RequestAircraftPhoto(next->first, next->second.state.registration, NetWorker::PRIO_PREFETCH,
+                                            ti.code, ti.fullName);
             AirlineInfo airline = AviationCatalog::LookupAirlineInfo(next->second.state.callsign, next->second.state.operatorName);
             if (airline.matched) mediaCache.RequestCarrierLogo(airline.iata, NetWorker::PRIO_PREFETCH);
             return;
@@ -2173,17 +3114,17 @@ void AircraftManager::UpdateIdleSelection(unsigned long now)
         }
     }
 
-    constexpr unsigned long IDLE_DELAY_MS = 15000;
+    constexpr unsigned long IDLE_DELAY_MS = 30000;
     constexpr unsigned long ROTATION_INTERVAL_MS = 20000;
     auto selected = trackedAircraft.find(selectedIcao);
-    const bool missing = !selectedIcao.isEmpty() && selected == trackedAircraft.end();
+    const bool missing = !selectedIcao.isEmpty() && selected == trackedAircraft.end() && !FindRareCatch(selectedIcao);
     if (interactionPaused && !missing && now - lastInteractionMs < IDLE_DELAY_MS) return;
     interactionPaused = false;
 
     if (selected != trackedAircraft.end() && IsAircraftVisible(selected->second) &&
         now - lastRotationMs < ROTATION_INTERVAL_MS) {
-        // Warm route + photo + logo for the next plane a few seconds early so the switch is instant
-        if (now - lastRotationMs >= ROTATION_INTERVAL_MS - 5000) PrefetchNextInRotation(now);
+        // Warm route + photo + logo for the next plane 10s early so the switch is instant
+        if (now - lastRotationMs >= ROTATION_INTERVAL_MS - 10000) PrefetchNextInRotation(now);
         return;
     }
 
@@ -2200,7 +3141,9 @@ void AircraftManager::UpdateIdleSelection(unsigned long now)
                     PopulateFlightDetail(selectedIcao, false); // non-blocking: queued on the worker
                 }
                 // Queue photo & logo in background
-                mediaCache.RequestAircraftPhoto(selectedIcao, next->second.state.registration);
+                AircraftTypeInfo ti = AviationCatalog::LookupAircraftType(
+                    next->second.state.typeCode, next->second.state.typeDescription, next->second.state.emitterCategory);
+                mediaCache.RequestAircraftPhoto(selectedIcao, next->second.state.registration, NetWorker::PRIO_VISIBLE, ti.code, ti.fullName);
                 AirlineInfo airline = AviationCatalog::LookupAirlineInfo(next->second.state.callsign, next->second.state.operatorName);
                 if (airline.matched) {
                     mediaCache.RequestCarrierLogo(airline.iata);
@@ -2233,9 +3176,14 @@ String AircraftManager::BuildStatusJson() const
     doc["radius"] = rad;
     doc["pinnedQuery"] = pinnedQuery;
     doc["pinnedIcao"] = pinnedIcao;
+    doc["pinTracked"] = (!pinnedIcao.isEmpty() && trackedAircraft.find(pinnedIcao) != trackedAircraft.end());
     doc["selectedIcao"] = selectedIcao;
     doc["giftTitle"] = giftTitle;
     doc["giftSubtitle"] = giftSubtitle;
+    doc["locationConfigured"] = HasLocationConfigured();
+    doc["brightness"] = dayBrightnessPct;
+    doc["sleeping"] = displaySleepRequested;
+    doc["units"] = (units == IMPERIAL) ? "imperial" : "metric";
     doc["trackedCount"] = GetSortedActiveFlights().size();
     doc["totalSpotted"] = stats.totalUniqueSeen;
     doc["closestDist"] = (stats.closestDistKm < 99999.0f) ? ConvertDistance(stats.closestDistKm) : 0.0f;

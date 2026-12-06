@@ -24,6 +24,8 @@ public:
 
     struct CachedPhoto {
         bool valid = false;
+        bool triedWithReg = false;
+        bool isRepresentative = false;
         uint16_t* pixels565 = nullptr; // PHOTO_CACHE_W * PHOTO_CACHE_H * 2 bytes in PSRAM
         String photographer;
         unsigned long lastUsedMs = 0;
@@ -41,10 +43,12 @@ public:
 
 private:
     static constexpr size_t MAX_CACHED_PHOTOS = 18;
+    static constexpr size_t MAX_CACHED_TYPE_PHOTOS = 16;
     static constexpr size_t MAX_CACHED_LOGOS  = 32;
     static constexpr uint8_t MAX_TRIES = 3;
 
     std::map<String, CachedPhoto> photoCache;
+    std::map<String, CachedPhoto> typePhotoCache;
     std::map<String, CachedLogo> logoCache;
     SemaphoreHandle_t mutex = nullptr;
     NetWorker* worker = nullptr;
@@ -59,12 +63,15 @@ private:
     static bool GetPngDimensions(const uint8_t* data, size_t len, int& outW, int& outH);
 
     void EvictOldestPhotoIfNeeded();
+    void EvictOldestTypePhotoIfNeeded();
     void EvictOldestLogoIfNeeded();
 
-    void FetchAircraftPhotoNow(const String& icao24, const String& reg);
+    void FetchAircraftPhotoNow(const String& icao24, const String& reg, const String& typeCode, const String& typeFullName);
+    void FetchTypePhotoNow(const String& typeCode, const String& typeFullName);
     void FetchCarrierLogoNow(const String& iata);
 
-    void RecordPhotoFailure(const String& key, bool permanent);
+    void RecordPhotoFailure(const String& key, bool permanent, bool hadReg);
+    void RecordTypePhotoFailure(const String& key, bool permanent);
     void RecordLogoFailure(const String& key, bool permanent);
 
 public:
@@ -76,7 +83,8 @@ public:
     bool IsMediaEnabled() const { return mediaEnabled; }
     uint32_t Version() const { return version; }
 
-    void RequestAircraftPhoto(const String& icao24, const String& reg, int prio = NetWorker::PRIO_VISIBLE);
+    void RequestAircraftPhoto(const String& icao24, const String& reg, int prio = NetWorker::PRIO_VISIBLE, const String& typeCode = "", const String& typeFullName = "");
+    void RequestTypePhoto(const String& typeCode, const String& typeFullName, int prio = NetWorker::PRIO_VISIBLE);
     void RequestCarrierLogo(const String& iata, int prio = NetWorker::PRIO_VISIBLE);
 
     bool HasAircraftPhoto(const String& icao24) const;

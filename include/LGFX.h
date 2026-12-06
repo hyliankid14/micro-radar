@@ -121,24 +121,94 @@ public:
 // UI typography. On the 7" CrowPanel the legacy bitmap fonts (1/2/4/6) are replaced
 // by anti-aliased DejaVu faces for a cleaner look. Set UI_SMOOTH_FONTS to 0 to revert.
 // ---------------------------------------------------------------------------
-#ifndef UI_SMOOTH_FONTS
 #ifdef CROWPANEL_7
-#define UI_SMOOTH_FONTS 1
-#else
-#define UI_SMOOTH_FONTS 0
+#include "B612Fonts.h"
 #endif
+
+enum UiFontRole : uint8_t {
+    FONT_XS   = 0, // B612 Regular 11px — micro labels, tags, captions
+    FONT_SM   = 1, // B612 Regular 13px — body, airline name, city pairs
+    FONT_MONO = 2, // B612 Mono Bold 14px — tabular numbers, callsigns
+    FONT_MD   = 3, // B612 Bold 16px — button labels, section headers
+    FONT_LG   = 4, // B612 Bold 22px — card callsign, stat values
+    FONT_XL   = 5, // B612 Mono Bold 34px — airport IATA codes, clock
+    FONT_CLOCK = 6, // B612 Bold 96px — smooth ambient clock digits
+    FONT_COUNT = 7
+};
+
+#ifdef CROWPANEL_7
+struct B612FontSlot {
+    lgfx::PointerWrapper data;
+    lgfx::VLWfont vlw;
+    bool loaded = false;
+};
+
+inline B612FontSlot& GetB612FontSlot(UiFontRole role)
+{
+    static B612FontSlot slots[FONT_COUNT];
+    return slots[static_cast<uint8_t>(role)];
+}
+
+inline void InitB612Fonts()
+{
+    struct Spec { UiFontRole role; const uint8_t* bytes; uint32_t len; };
+    const Spec specs[FONT_COUNT] = {
+        { FONT_XS,   B612_XS_11_VLW,   sizeof(B612_XS_11_VLW) },
+        { FONT_SM,   B612_SM_13_VLW,   sizeof(B612_SM_13_VLW) },
+        { FONT_MONO, B612_MONO_14_VLW, sizeof(B612_MONO_14_VLW) },
+        { FONT_MD,   B612_MD_16_VLW,   sizeof(B612_MD_16_VLW) },
+        { FONT_LG,    B612_LG_22_VLW,    sizeof(B612_LG_22_VLW) },
+        { FONT_XL,    B612_XL_34_VLW,    sizeof(B612_XL_34_VLW) },
+        { FONT_CLOCK, B612_CLOCK_96_VLW, sizeof(B612_CLOCK_96_VLW) },
+    };
+    for (const auto& s : specs) {
+        B612FontSlot& slot = GetB612FontSlot(s.role);
+        if (slot.loaded) continue;
+        slot.data.set(s.bytes, s.len);
+        slot.loaded = slot.vlw.loadFont(&slot.data);
+        if (!slot.loaded) {
+            Serial.printf("[UI] Failed to load VLW font role %d\n", static_cast<int>(s.role));
+        }
+    }
+}
+
+template <typename Gfx>
+inline void SetUiFont(Gfx& g, UiFontRole role)
+{
+    B612FontSlot& slot = GetB612FontSlot(role);
+    if (slot.loaded) {
+        g.setFont(&slot.vlw);
+        return;
+    }
+    switch (role) {
+        case FONT_XS:   g.setFont(&lgfx::fonts::DejaVu9);  break;
+        case FONT_SM:   g.setFont(&lgfx::fonts::DejaVu12); break;
+        case FONT_MONO: g.setFont(&lgfx::fonts::DejaVu12); break;
+        case FONT_MD:   g.setFont(&lgfx::fonts::DejaVu12); break;
+        case FONT_LG:   g.setFont(&lgfx::fonts::DejaVu24); break;
+        case FONT_XL:   g.setFont(&lgfx::fonts::DejaVu40); break;
+        default:        g.setFont(&lgfx::fonts::DejaVu12); break;
+    }
+}
+#else
+inline void InitB612Fonts() {}
+template <typename Gfx>
+inline void SetUiFont(Gfx& g, UiFontRole role)
+{
+    g.setTextFont(role >= FONT_LG ? 4 : (role >= FONT_SM ? 2 : 1));
+}
 #endif
 
 template <typename Gfx>
 inline void UseFont(Gfx& g, int legacyFont)
 {
-#if UI_SMOOTH_FONTS
+#ifdef CROWPANEL_7
     switch (legacyFont) {
-        case 1:  g.setFont(&lgfx::fonts::DejaVu9);  break;
-        case 2:  g.setFont(&lgfx::fonts::DejaVu12); break;
-        case 4:  g.setFont(&lgfx::fonts::DejaVu24); break;
-        case 6:  g.setFont(&lgfx::fonts::DejaVu40); break;
-        default: g.setFont(&lgfx::fonts::DejaVu12); break;
+        case 1:  SetUiFont(g, FONT_XS); break;
+        case 2:  SetUiFont(g, FONT_SM); break;
+        case 4:  SetUiFont(g, FONT_LG); break;
+        case 6:  SetUiFont(g, FONT_XL); break;
+        default: SetUiFont(g, FONT_SM); break;
     }
 #else
     g.setTextFont(legacyFont);

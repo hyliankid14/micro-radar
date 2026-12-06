@@ -27,6 +27,10 @@ HttpResult HttpRequestManager::Get(const String& url, const std::vector<std::pai
     const String queryParams = BuildQueryString(params);
     const String fullUrl = url + queryParams;
 
+    HTTPClient http;
+    http.setConnectTimeout(3500);
+    http.setTimeout(4500);
+    http.setReuse(false);
     http.begin(fullUrl);
 
     // add headers to request
@@ -59,6 +63,10 @@ HttpResult HttpRequestManager::Post(const String& url, const String& body, const
 {
     HttpResult result{ false, 0, "", "" };
 
+    HTTPClient http;
+    http.setConnectTimeout(3500);
+    http.setTimeout(4500);
+    http.setReuse(false);
     http.begin(url);
 
     // add headers to request

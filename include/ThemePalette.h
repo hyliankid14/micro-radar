@@ -7,7 +7,9 @@ enum DisplayViewMode {
     VIEW_RADAR_SPLIT = 0,
     VIEW_DEPARTURE_BOARD = 1,
     VIEW_PORTRAIT_POSTER = 2,
-    VIEW_COUNT = 3
+    VIEW_BOARDING_PASS = 3,
+    VIEW_AMBIENT_CLOCK = 4,
+    VIEW_COUNT = 5
 };
 
 enum ThemeId {
@@ -183,35 +185,35 @@ inline const ThemePalette& GetThemePalette(ThemeId id)
             lgfx::color888(190, 222, 255), // buttonBorder
             lgfx::color888(245, 250, 255)  // buttonText
         },
-        // 4: Classic Radar Green (Refined Phosphor CRT)
+        // 4: Classic Radar Green (Refined 3-Tone Phosphor CRT)
         {
             THEME_RADAR_CRT, "radar", "Classic Radar", false,
-            lgfx::color888(2, 10, 4),      // bgPrimary
-            lgfx::color888(5, 20, 9),      // bgSecondary
-            lgfx::color888(6, 24, 11),     // bgCard
-            lgfx::color888(10, 42, 18),    // bgHeader
-            lgfx::color888(8, 30, 14),     // bgRowAlt
-            lgfx::color888(14, 56, 24),    // bgProgressTrack
-            lgfx::color888(28, 215, 76),   // borderPrimary
-            lgfx::color888(16, 108, 42),   // borderSecondary
-            lgfx::color888(10, 52, 22),    // gridLine
-            lgfx::color888(140, 255, 168), // textPrimary
-            lgfx::color888(72, 228, 156),  // textSecondary
-            lgfx::color888(42, 152, 78),   // textMuted
-            lgfx::color888(95, 255, 145),  // textAccent
-            lgfx::color888(240, 215, 60),  // textWarning
-            lgfx::color888(80, 245, 245),  // textPinned
-            lgfx::color888(24, 198, 64),   // radarRingOuter
-            lgfx::color888(12, 76, 26),    // radarRingInner
-            lgfx::color888(64, 245, 96),   // radarSweepLead
-            16, 175, 48,                   // radarSweep RGB
-            lgfx::color888(60, 255, 96),   // aircraftDot
-            lgfx::color888(90, 250, 250),  // aircraftSelected
-            lgfx::color888(18, 122, 44),   // aircraftTrail
-            lgfx::color888(64, 235, 175),  // routeLine
-            lgfx::color888(8, 32, 14),     // buttonBg
-            lgfx::color888(24, 188, 64),   // buttonBorder
-            lgfx::color888(130, 255, 158)  // buttonText
+            lgfx::color888(5, 13, 8),      // bgPrimary (deep phosphor slate)
+            lgfx::color888(9, 22, 14),     // bgSecondary (surface1)
+            lgfx::color888(12, 28, 17),    // bgCard (surface2)
+            lgfx::color888(14, 36, 22),    // bgHeader
+            lgfx::color888(11, 25, 16),    // bgRowAlt
+            lgfx::color888(18, 48, 28),    // bgProgressTrack
+            lgfx::color888(42, 168, 86),   // borderPrimary (calm structural border)
+            lgfx::color888(22, 82, 44),    // borderSecondary (subtle 1px hairline)
+            lgfx::color888(15, 48, 28),    // gridLine
+            lgfx::color888(210, 255, 220), // textPrimary (bright crisp phosphor)
+            lgfx::color888(116, 218, 152), // textSecondary (medium tone)
+            lgfx::color888(68, 142, 94),   // textMuted (dim tone, >= 3:1)
+            lgfx::color888(92, 245, 148),  // textAccent (clean emerald accent)
+            lgfx::color888(246, 200, 72),  // textWarning (warm amber)
+            lgfx::color888(92, 232, 238),  // textPinned (cyan)
+            lgfx::color888(34, 152, 76),   // radarRingOuter
+            lgfx::color888(18, 72, 38),    // radarRingInner
+            lgfx::color888(76, 232, 124),  // radarSweepLead
+            24, 156, 68,                   // radarSweep RGB
+            lgfx::color888(84, 248, 132),  // aircraftDot
+            lgfx::color888(100, 245, 250), // aircraftSelected
+            lgfx::color888(28, 110, 56),   // aircraftTrail
+            lgfx::color888(82, 230, 178),  // routeLine
+            lgfx::color888(12, 32, 19),    // buttonBg
+            lgfx::color888(30, 118, 60),   // buttonBorder
+            lgfx::color888(188, 248, 204)  // buttonText
         }
     };
 
@@ -250,6 +252,8 @@ inline DisplayViewMode ParseViewMode(const String& key)
     k.trim();
     if (k == "board" || k == "departure") return VIEW_DEPARTURE_BOARD;
     if (k == "poster" || k == "portrait") return VIEW_PORTRAIT_POSTER;
+    if (k == "ticket" || k == "boarding")  return VIEW_BOARDING_PASS;
+    if (k == "clock" || k == "ambient")    return VIEW_AMBIENT_CLOCK;
     return VIEW_RADAR_SPLIT;
 }
 
@@ -258,6 +262,8 @@ inline const char* ViewModeToKey(DisplayViewMode mode)
     switch (mode) {
         case VIEW_DEPARTURE_BOARD: return "board";
         case VIEW_PORTRAIT_POSTER: return "poster";
+        case VIEW_BOARDING_PASS:   return "ticket";
+        case VIEW_AMBIENT_CLOCK:   return "clock";
         default:                   return "radar";
     }
 }
@@ -267,6 +273,19 @@ inline const char* ViewModeToDisplayName(DisplayViewMode mode)
     switch (mode) {
         case VIEW_DEPARTURE_BOARD: return "DEPARTURE BOARD";
         case VIEW_PORTRAIT_POSTER: return "SPOTTER POSTER";
+        case VIEW_BOARDING_PASS:   return "BOARDING PASS";
+        case VIEW_AMBIENT_CLOCK:   return "AMBIENT CLOCK";
         default:                   return "RADAR + CARD";
+    }
+}
+
+inline const char* ViewModeToShortName(DisplayViewMode mode)
+{
+    switch (mode) {
+        case VIEW_DEPARTURE_BOARD: return "BOARD";
+        case VIEW_PORTRAIT_POSTER: return "POSTER";
+        case VIEW_BOARDING_PASS:   return "TICKET";
+        case VIEW_AMBIENT_CLOCK:   return "CLOCK";
+        default:                   return "RADAR";
     }
 }

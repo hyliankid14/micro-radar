@@ -41,9 +41,11 @@ The original project uses an ESP32-C3 module with a round 1.28" GC9A01 display. 
 The `crowpanel-7` PlatformIO environment supports the Elecrow CrowPanel Basic 7-inch ESP32-S3 (800×480, 4 MB flash, 8 MB PSRAM) with a full suite of living-room aviation display features inspired by [AvioFrame](https://avioframe.com/):
 
 - **3 Switchable Display Views**:
-  - **Radar + Spotter Card (`RADAR + CARD`)**: Split view with circular radar scope, range rings, compass markers, breadcrumb flight trails, and a detailed Spotter Card on the right.
-  - **Split-Flap Airport Departure Board (`DEPARTURE BOARD`)**: Full-screen retro mechanical split-flap / LED terminal board displaying up to 7 live flights sorted by distance (tap any row to open its full poster).
-  - **AvioFrame Portrait Poster (`SPOTTER POSTER`)**: Full-screen gallery poster featuring large aircraft photography/schematics, carrier branding, origin/destination route progress bar, 6 avionics telemetry cards, and a mini compass locator radar.
+  - **Radar + Spotter Card (`RADAR`)**: Circular radar scope with smooth gradient sweep, 45° range ring labels, altitude colour-coded aircraft glyphs, fading trails, decluttered non-overlapping labels, and a 2×3 telemetry Spotter Card on the right.
+  - **Live Overhead Board (`BOARD`)**: Full-screen terminal board displaying up to 7 live flights sorted by distance with real carrier logos, tabular `B612 Mono` telemetry, and a tap-to-open poster action.
+  - **Spotter Poster (`POSTER`)**: Full-screen gallery poster featuring large aircraft photography (baseline + progressive JPEG decode), carrier branding, origin/destination route progress bar, `B612` avionics stat tiles, and a mini compass locator radar.
+- **Anti-Aliased B612 Typography & 40 px Touch Toolbar**:
+  - Uses subsetted `B612` / `B612 Mono` VLW fonts across a 6-tier type scale with automatic text-fitting, a 40 px bottom toolbar (`RADAR`/`BOARD`/`POSTER`, theme swatch, brightness slider, stats, Wi-Fi RSSI), and a `GET /screenshot.bmp` endpoint for crisp framebuffer capture.
 - **5 Color Themes**: **Midnight Cockpit** (EFIS cyan/magenta), **AvioFrame Gallery Light** (warm paper & vermilion ink), **Split-Flap Solari Amber**, **Technical Blueprint**, and **Classic Radar Green**.
 - **Real Aircraft Photos & Carrier Logos (PSRAM Cache + Vector Fallbacks)**:
   - Automatically downloads higher-resolution real aircraft photos (`thumbnail_large`, cached at 420×280) via the **Planespotters.net API** and carrier logos (cached at 160×64 with CDN fallback chain) into the 8 MB PSRAM, decoded into 16-bit RGB565 bitmaps and displayed across all views (including every row of the Departure Board) with photographer attribution.

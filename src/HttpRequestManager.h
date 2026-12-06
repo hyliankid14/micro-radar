@@ -13,8 +13,6 @@ struct HttpResult {
 class HttpRequestManager
 {
 private:
-    HTTPClient http;
-
     String BuildQueryString(const std::vector<std::pair<String, String>>& params) const;
 
 public:

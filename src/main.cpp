@@ -7,9 +7,12 @@
 #include <Wire.h>
 #ifdef CROWPANEL_7
 #include "Backlight.h"
+#include <soc/gpio_reg.h>
+#include <soc/io_mux_reg.h>
 #endif
 
 #include "LGFX.h"
+#include "Ui.h"
 #include "WiFiManagerHelpers.h"
 #include "ConfigurationWebServer.h"
 #include "AirportDatabase.h"
@@ -46,6 +49,7 @@ DeviceState deviceState = STATE_ON;
 #else
 unsigned long lastWakeInteractionMs = 0;
 bool g_uiEvent = false;                     // touch press/release this loop -> force a redraw
+bool g_displayUserOff = false;              // toggled by physical BOOT button (GPIO 0)
 unsigned long brightnessPanelUntilMs = 0;   // brightness slider overlay visible until
 bool brightnessDragging = false;
 int g_pressedToolbarSlot = -1;
@@ -315,7 +319,7 @@ static void DrawBootSplash(LGFX_Sprite& buf, const String& title, const String& 
   buf.drawCentreString(subtitle.isEmpty() ? "Live Aviation Display" : subtitle, 400, 74);
 
   ThemePalette bootTheme = GetThemePalette(THEME_COCKPIT);
-  VectorArt::DrawAircraftSilhouette(buf, 180, 124, 440, 210, SIL_WIDEBODY_TWIN, bootTheme, "A35K", "AVIOFRAME EDITION", "LIVE ADS-B", true);
+  VectorArt::DrawAircraftSilhouette(buf, 180, 124, 440, 210, SIL_WIDEBODY_TWIN, bootTheme, "A35K", "SKY FRAME", "LIVE ADS-B", true);
 
   UseFont(buf, 4);
   buf.setTextColor(lgfx::color888(255, 206, 72));
@@ -354,14 +358,6 @@ static void DrawViewIcon(LGFX_Sprite& buf, int cx, int cy, uint32_t color)
   buf.drawFastHLine(cx, cy, 5, color);
 }
 
-static void DrawPaletteIcon(LGFX_Sprite& buf, int cx, int cy, uint32_t color)
-{
-  buf.drawCircle(cx, cy, 6, color);
-  buf.fillCircle(cx - 2, cy - 2, 1, color);
-  buf.fillCircle(cx + 2, cy - 2, 1, color);
-  buf.fillCircle(cx - 2, cy + 2, 1, color);
-}
-
 static void DrawChartIcon(LGFX_Sprite& buf, int cx, int cy, uint32_t color)
 {
   buf.fillRect(cx - 5, cy, 2, 5, color);
@@ -369,19 +365,28 @@ static void DrawChartIcon(LGFX_Sprite& buf, int cx, int cy, uint32_t color)
   buf.fillRect(cx + 3, cy - 5, 2, 10, color);
 }
 
+static void DrawWifiBars(LGFX_Sprite& buf, int x, int bottomY, int32_t rssi, uint32_t activeCol, uint32_t dimCol)
+{
+  int bars = (rssi >= -60) ? 4 : (rssi >= -70) ? 3 : (rssi >= -80) ? 2 : (WiFi.status() == WL_CONNECTED ? 1 : 0);
+  for (int i = 0; i < 4; ++i) {
+    int h = 4 + i * 3;
+    buf.fillRect(x + i * 5, bottomY - h, 3, h, (i < bars) ? activeCol : dimCol);
+  }
+}
+
 static int ToolbarSlotFromX(int x)
 {
-  if (x < 90)  return 0;
-  if (x < 174) return 1;
-  if (x < 312) return 2;
-  if (x < 452) return 3;
-  if (x < 498) return 4;
-  if (x < 596) return 5;
+  if (x < 93)  return 0; // ZOOM + (8..90)
+  if (x < 181) return 1; // ZOOM - (96..178)
+  if (x < 291) return 2; // VIEW (184..288)
+  if (x < 449) return 3; // THEME (294..446)
+  if (x < 497) return 4; // BRIGHTNESS (452..494)
+  if (x < 603) return 5; // STATS (500..600)
   return -1;
 }
 
-// Brightness slider overlay (above the toolbar). Auto-dismisses a few seconds after last touch.
-constexpr int BR_PANEL_X = 196, BR_PANEL_Y = 374, BR_PANEL_W = 408, BR_PANEL_H = 58;
+// Brightness slider overlay (above the 40px toolbar). Auto-dismisses a few seconds after last touch.
+constexpr int BR_PANEL_X = 196, BR_PANEL_Y = 364, BR_PANEL_W = 408, BR_PANEL_H = 60;
 constexpr int BR_TRACK_X = 252, BR_TRACK_W = 296;
 
 static int BrightnessFromX(int x)
@@ -396,8 +401,7 @@ static void DrawBrightnessPanel(LGFX_Sprite& buf, const ThemePalette& theme)
   if (millis() >= brightnessPanelUntilMs) return;
   const int pct = aircraftManager.GetBrightness();
 
-  buf.fillRoundRect(BR_PANEL_X, BR_PANEL_Y, BR_PANEL_W, BR_PANEL_H, 8, theme.bgCard);
-  buf.drawRoundRect(BR_PANEL_X, BR_PANEL_Y, BR_PANEL_W, BR_PANEL_H, 8, theme.borderPrimary);
+  Ui::DrawCard(buf, BR_PANEL_X, BR_PANEL_Y, BR_PANEL_W, BR_PANEL_H, theme.bgCard, theme.borderPrimary, Ui::RAD_MD);
 
   const int cy = BR_PANEL_Y + BR_PANEL_H / 2;
   DrawSunIcon(buf, BR_PANEL_X + 28, cy, theme.textAccent);
@@ -406,77 +410,88 @@ static void DrawBrightnessPanel(LGFX_Sprite& buf, const ThemePalette& theme)
   buf.fillRoundRect(BR_TRACK_X, cy - 3, BR_TRACK_W, 6, 3, theme.bgProgressTrack);
   const int fillW = (int)((pct - 5) / 95.0f * BR_TRACK_W);
   buf.fillRoundRect(BR_TRACK_X, cy - 3, max(fillW, 6), 6, 3, theme.textAccent);
-  buf.fillCircle(BR_TRACK_X + fillW, cy, 11, theme.textAccent);
-  buf.fillCircle(BR_TRACK_X + fillW, cy, 5, theme.bgCard);
+  buf.fillSmoothCircle(BR_TRACK_X + fillW, cy, 11, theme.textAccent);
+  buf.fillSmoothCircle(BR_TRACK_X + fillW, cy, 5, theme.bgCard);
 
-  UseFont(buf, 2);
+  Ui::SetFont(buf, FONT_MD);
   buf.setTextColor(theme.textPrimary);
-  buf.drawRightString(String(pct) + "%", BR_PANEL_X + BR_PANEL_W - 14, cy - 8);
+  buf.drawRightString(String(pct) + "%", BR_PANEL_X + BR_PANEL_W - 14, cy - buf.fontHeight() / 2);
 }
 
 static void DrawBottomToolbar(LGFX_Sprite& buf, const ThemePalette& theme)
 {
-  const int y = 442;
-  const int h = 32;
+  const int y = 434;
+  const int h = 40;
+  const int cy = y + h / 2;
   const unsigned long nowMs = millis();
   const int activeSlot = (nowMs < g_pressedToolbarUntilMs) ? g_pressedToolbarSlot : -1;
-
-  auto drawBtn = [&](int slot, int x, int w, int iconSpace, const String& label, bool highlighted = false) {
-    const bool pressed = (slot == activeSlot);
-    const bool lit = highlighted || pressed;
-    buf.fillRoundRect(x, y, w, h, 5, lit ? theme.bgHeader : theme.buttonBg);
-    buf.drawRoundRect(x, y, w, h, 5, lit ? theme.textAccent : theme.buttonBorder);
-    if (pressed) {
-      buf.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 4, theme.textAccent);
-    }
-    if (!label.isEmpty()) {
-      UseFont(buf, 2);
-      buf.setTextSize(1);
-      buf.setTextColor(lit ? theme.textAccent : theme.buttonText);
-      buf.drawCentreString(label, x + iconSpace + (w - iconSpace) / 2, y + 9);
-    }
-  };
 
   auto slotColor = [&](int slot, bool highlighted = false) -> uint32_t {
     return (highlighted || slot == activeSlot) ? theme.textAccent : theme.buttonText;
   };
 
+  // Draws button shell and returns content start X when icon+label are centred together
+  auto drawShell = [&](int slot, int x, int w, bool highlighted = false) {
+    const bool pressed = (slot == activeSlot);
+    const bool lit = highlighted || pressed;
+    buf.fillRoundRect(x, y, w, h, Ui::RAD_SM, lit ? theme.bgHeader : theme.buttonBg);
+    buf.drawRoundRect(x, y, w, h, Ui::RAD_SM, lit ? theme.textAccent : theme.buttonBorder);
+    if (pressed) {
+      buf.drawRoundRect(x + 1, y + 1, w - 2, h - 2, Ui::RAD_SM - 1, theme.textAccent);
+    }
+  };
+
+  const Ui::FontRole btnRoles[3] = { FONT_MD, FONT_SM, FONT_XS };
+
+  auto drawIconLabelBtn = [&](int slot, int x, int w, const String& label, int iconW, std::function<void(int, int, uint32_t)> drawIcon, bool highlighted = false) {
+    drawShell(slot, x, w, highlighted);
+    uint32_t fg = slotColor(slot, highlighted);
+    const int pad = 8;
+    const int gap = iconW > 0 ? 6 : 0;
+    String fit = Ui::FitText(buf, label, w - pad * 2 - iconW - gap, btnRoles, 3, "toolbar");
+    int labelW = fit.isEmpty() ? 0 : static_cast<int>(buf.textWidth(fit));
+    int totalW = iconW + (labelW > 0 ? gap + labelW : 0);
+    int startX = x + (w - totalW) / 2;
+    if (iconW > 0) drawIcon(startX + iconW / 2, cy, fg);
+    if (!fit.isEmpty()) {
+      buf.setTextColor(fg);
+      buf.drawString(fit, startX + iconW + gap, cy - buf.fontHeight() / 2);
+    }
+  };
+
+  drawIconLabelBtn(0, 8, 82, "ZOOM +", 14, [&](int ix, int iy, uint32_t c) { DrawMagnifierIcon(buf, ix, iy, true, c); });
+  drawIconLabelBtn(1, 96, 82, "ZOOM -", 14, [&](int ix, int iy, uint32_t c) { DrawMagnifierIcon(buf, ix, iy, false, c); });
+  drawIconLabelBtn(2, 184, 104, ViewModeToShortName(aircraftManager.GetViewMode()), 14, [&](int ix, int iy, uint32_t c) { DrawViewIcon(buf, ix, iy, c); });
+  drawIconLabelBtn(3, 294, 152, ThemeIdToDisplayName(aircraftManager.GetThemeId()), 12, [&](int ix, int iy, uint32_t c) {
+    buf.fillSmoothCircle(ix, iy, 5, theme.textAccent);
+    buf.drawCircle(ix, iy, 5, c);
+  });
+
   const bool brightOpen = nowMs < brightnessPanelUntilMs;
-  drawBtn(0, 8,   78, 18, "ZOOM +");
-  DrawMagnifierIcon(buf, 20, y + h / 2, true, slotColor(0));
-
-  drawBtn(1, 92,  78, 18, "ZOOM -");
-  DrawMagnifierIcon(buf, 104, y + h / 2, false, slotColor(1));
-
-  drawBtn(2, 176, 134, 18, ViewModeToDisplayName(aircraftManager.GetViewMode()));
-  DrawViewIcon(buf, 188, y + h / 2, slotColor(2));
-
-  drawBtn(3, 316, 134, 18, ThemeIdToDisplayName(aircraftManager.GetThemeId()));
-  DrawPaletteIcon(buf, 328, y + h / 2, slotColor(3));
-
-  drawBtn(4, 456, 40, 0, "", brightOpen);
-  DrawSunIcon(buf, 476, y + h / 2, slotColor(4, brightOpen));
+  drawShell(4, 452, 42, brightOpen);
+  DrawSunIcon(buf, 473, cy, slotColor(4, brightOpen));
 
   const bool statsOpen = aircraftManager.IsStatsModalOpen();
-  drawBtn(5, 502, 90, 16, String("STATS ") + String(aircraftManager.GetSpotterStats().totalUniqueSeen), statsOpen);
-  DrawChartIcon(buf, 513, y + h / 2, slotColor(5, statsOpen));
+  drawIconLabelBtn(5, 500, 100, String("STATS ") + String(aircraftManager.GetSpotterStats().totalUniqueSeen), 12, [&](int ix, int iy, uint32_t c) {
+    DrawChartIcon(buf, ix, iy, c);
+  }, statsOpen);
 
-  // Right status & IP info box
-  buf.fillRoundRect(598, y, 194, h, 5, theme.bgSecondary);
-  buf.drawRoundRect(598, y, 194, h, 5, theme.borderSecondary);
+  // Right status chip: Range + IP + Wi-Fi RSSI bars (tap to open Phone Remote & Wi-Fi modal)
+  const bool wifiOpen = aircraftManager.IsWifiModalOpen();
+  Ui::DrawCard(buf, 606, y, 186, h, wifiOpen ? theme.bgHeader : theme.bgSecondary, wifiOpen ? theme.textAccent : theme.borderSecondary, Ui::RAD_SM);
 
-  UseFont(buf, 1);
+  Ui::SetFont(buf, FONT_XS);
   buf.setTextColor(theme.textPrimary);
   float rangeDist = aircraftManager.ConvertDistance(static_cast<float>(aircraftManager.getRadius() * 111.32));
-  String rangeStr = "Range: " + String(rangeDist, rangeDist < 15.0f ? 1 : 0) + " " + aircraftManager.DistUnit();
-  buf.drawString(rangeStr, 606, y + 6);
+  String rangeStr = "Range " + String(rangeDist, rangeDist < 15.0f ? 1 : 0) + " " + aircraftManager.DistUnit();
+  buf.drawString(rangeStr, 614, y + 6);
 
-  buf.setTextColor(theme.textAccent);
-  String hostStr = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "microradar.local";
-  buf.drawString(hostStr, 606, y + 18);
+  const bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  buf.setTextColor(wifiOk ? theme.textAccent : theme.textWarning);
+  String hostStr = wifiOk ? WiFi.localIP().toString() : "Reconnecting...";
+  buf.drawString(Ui::Ellipsize(buf, hostStr, 140, "toolbar-ip"), 614, y + 21);
 
-  buf.setTextColor(theme.textMuted);
-  buf.drawRightString("RST 3s", 786, y + 6);
+  DrawWifiBars(buf, 764, y + h - 8, WiFi.RSSI(), theme.textAccent, theme.borderSecondary);
 
   DrawBrightnessPanel(buf, theme);
 }
@@ -530,6 +545,11 @@ void setup()
     Serial.println("[BOOT] Display init FAILED");
     while (true) delay(1000);
   }
+#ifdef CROWPANEL_7
+  // Enable input buffer on GPIO 0 (shared with LCD_PCLK) without disconnecting PCLK
+  PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[0]);
+#endif
+  InitB612Fonts();
 #ifndef CROWPANEL_7
   tft.invertDisplay(true);
 #endif
@@ -559,6 +579,7 @@ void setup()
 
   WiFiManagerHelpers::ConfigureWiFiManager(wm, tft);
   wm.autoConnect(WiFiManagerHelpers::WiFiManagerName);
+  WiFi.setAutoReconnect(true);
   Serial.println("[BOOT] WiFi connected");
 
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
@@ -574,6 +595,7 @@ void setup()
 
   configServer.SetAirportDatabase(&airportDb);
   configServer.SetAircraftManager(&aircraftManager);
+  configServer.SetFramebuffer(&backbuffer);
   configServer.Initialise();
   airlabsManager.Initialise();
 
@@ -601,8 +623,75 @@ void setup()
   Serial.printf("[NTP] UTC synced to: %ld\n", (long)time(nullptr));
 }
 
+#ifdef CROWPANEL_7
+static bool IsBootButtonPressed()
+{
+  // GPIO 0 is shared with 14 MHz LCD_PCLK. Sampling for ~200 us (~2,800 PCLK cycles)
+  // sees HIGH pulses whenever PCLK is free-running, and stays all-LOW only when BOOT is pressed.
+  uint32_t anyHigh = 0;
+  for (int i = 0; i < 100; ++i) {
+    anyHigh |= (REG_READ(GPIO_IN_REG) & 1u);
+    esp_rom_delay_us(2);
+  }
+  return anyHigh == 0;
+}
+
+static void HandleCrowpanelBootButton(unsigned long now)
+{
+  static bool armed = true;
+  static bool wakeOnRelease = false;
+  static unsigned long highSinceMs = 0;
+  static unsigned long lastToggleMs = 0;
+
+  if (IsBootButtonPressed()) {
+    highSinceMs = now;
+    if (armed && (now - lastToggleMs >= 300)) {
+      armed = false;
+      lastToggleMs = now;
+      if (!g_displayUserOff) {
+        // Turn OFF immediately on press so LCD_PCLK short isn't visible
+        g_displayUserOff = true;
+        Backlight::SetImmediate(0);
+        Serial.println("[PWR] Display OFF via BOOT button");
+      } else {
+        // Defer turning backlight ON until BOOT is released so LCD_PCLK is clean
+        wakeOnRelease = true;
+      }
+    }
+  } else {
+    if (wakeOnRelease && (now - highSinceMs >= 15)) {
+      wakeOnRelease = false;
+      g_displayUserOff = false;
+      lastWakeInteractionMs = now;
+      g_uiEvent = true;
+      int level = aircraftManager.GetBrightness();
+      if (aircraftManager.IsNightQuietHours() && (now - lastWakeInteractionMs > 60000)) {
+        level = aircraftManager.GetNightBrightness();
+      }
+      Backlight::SetImmediate(level);
+      Serial.println("[PWR] Display ON via BOOT button");
+    }
+    if (!armed && (now - highSinceMs >= 40)) {
+      armed = true;
+    }
+  }
+}
+#endif
+
 void loop()
 {
+#ifdef CROWPANEL_7
+  HandleCrowpanelBootButton(millis());
+  if (g_displayUserOff) {
+    Backlight::SetImmediate(0);
+    delay(20);
+    return;
+  }
+  if (aircraftManager.ConsumeWifiResetRequest()) {
+    wm.resetSettings();
+    ESP.restart();
+  }
+#endif
 #ifndef CROWPANEL_7
   handlePwrButton();
   handleZoomButtons();
@@ -622,16 +711,28 @@ void loop()
     static unsigned long touchDownMs = 0;
     static int lastTouchX = 0, lastTouchY = 0;
     static bool wasTouching = false;
+    static bool wakeTapConsumed = false;
     static const unsigned long TAP_MAX_MS = 550;
 
     auto touch = TouchManager::ConsumeTouch();
     unsigned long now = millis();
 
-    if (touch.valid) {
+    if (touch.valid
 #ifdef CROWPANEL_7
-      g_uiEvent = true;
+        && !g_displayUserOff
+#endif
+    ) {
+#ifdef CROWPANEL_7
+      const bool wasDimmedOrSleeping = aircraftManager.IsDisplaySleeping() ||
+                                       (Backlight::Target() < static_cast<float>(aircraftManager.GetBrightness() - 2));
       lastWakeInteractionMs = now;
       aircraftManager.NoteInteraction(now);
+      if (!wasTouching && wasDimmedOrSleeping) {
+        wakeTapConsumed = true;
+        aircraftManager.SetDisplaySleep(false);
+        Backlight::SetTarget(aircraftManager.GetBrightness());
+        Serial.println("[PWR] Woke display on first touch (tap consumed)");
+      }
 #endif
       if (!wasTouching) {
         touchDownMs = now;
@@ -641,23 +742,21 @@ void loop()
       lastTouchX = touch.x;
       lastTouchY = touch.y;
 #ifdef CROWPANEL_7
-      if (touch.y >= 438) {
-        g_pressedToolbarSlot = ToolbarSlotFromX(touch.x);
-        g_pressedToolbarUntilMs = now + 180;
-      }
-      if (now < brightnessPanelUntilMs) {
-        const bool inPanel = touch.x >= BR_PANEL_X && touch.x < BR_PANEL_X + BR_PANEL_W &&
-                             touch.y >= BR_PANEL_Y && touch.y < BR_PANEL_Y + BR_PANEL_H;
-        if (brightnessDragging || (inPanel && touchDownMs == now)) brightnessDragging = true;
-        if (brightnessDragging) {
-          aircraftManager.SetBrightness(BrightnessFromX(touch.x), false);
-          brightnessPanelUntilMs = now + 3000;
+      if (!wakeTapConsumed) {
+        if (touch.y >= 430) {
+          g_pressedToolbarSlot = ToolbarSlotFromX(touch.x);
+          g_pressedToolbarUntilMs = now + 180;
         }
-      }
-      if (touch.x >= 680 && touch.y >= 440 && now - touchDownMs >= 3000) {
-        Serial.println("[RESET] Clearing WiFi credentials");
-        wm.resetSettings();
-        ESP.restart();
+        if (now < brightnessPanelUntilMs) {
+          const bool inPanel = touch.x >= BR_PANEL_X && touch.x < BR_PANEL_X + BR_PANEL_W &&
+                               touch.y >= BR_PANEL_Y && touch.y < BR_PANEL_Y + BR_PANEL_H;
+          if (brightnessDragging || (inPanel && touchDownMs == now)) brightnessDragging = true;
+          if (brightnessDragging) {
+            g_uiEvent = true;
+            aircraftManager.SetBrightness(BrightnessFromX(touch.x), false);
+            brightnessPanelUntilMs = now + 3000;
+          }
+        }
       }
 #endif
     } else if (wasTouching) {
@@ -666,30 +765,36 @@ void loop()
 #endif
       unsigned long duration = now - touchDownMs;
       wasTouching = false;
+      const bool skipTap = wakeTapConsumed;
+      wakeTapConsumed = false;
 #ifdef CROWPANEL_7
-      if (brightnessDragging) {
+      if (skipTap) {
+        // First tap only woke the screen; do not trigger UI actions underneath
+      } else if (brightnessDragging) {
         brightnessDragging = false;
         aircraftManager.SetBrightness(aircraftManager.GetBrightness(), true); // persist final value
         brightnessPanelUntilMs = now + 3000;
       } else
 #endif
-      if (duration < TAP_MAX_MS) {
+      if (!skipTap && duration < TAP_MAX_MS) {
         Serial.printf("[TOUCH] Tap at %d,%d (hold=%lums)\n", lastTouchX, lastTouchY, duration);
 #ifdef CROWPANEL_7
-        if (lastTouchY >= 438) {
+        if (lastTouchY >= 430) {
           // Bottom Toolbar Touch Zones
-          if (lastTouchX < 90) {
+          if (lastTouchX < 93) {
             aircraftManager.adjustRadius(-ZOOM_STEP);
-          } else if (lastTouchX < 174) {
+          } else if (lastTouchX < 181) {
             aircraftManager.adjustRadius(+ZOOM_STEP);
-          } else if (lastTouchX < 312) {
+          } else if (lastTouchX < 291) {
             aircraftManager.CycleViewMode();
-          } else if (lastTouchX < 452) {
+          } else if (lastTouchX < 449) {
             aircraftManager.CycleTheme();
-          } else if (lastTouchX < 498) {
+          } else if (lastTouchX < 497) {
             brightnessPanelUntilMs = (millis() < brightnessPanelUntilMs) ? 0 : millis() + 3000;
-          } else if (lastTouchX < 596) {
+          } else if (lastTouchX < 603) {
             aircraftManager.ToggleStatsModal();
+          } else {
+            aircraftManager.ToggleWifiModal();
           }
           zoomRadius = aircraftManager.getRadius();
         } else {
@@ -713,10 +818,11 @@ void loop()
   }
 
 #ifdef CROWPANEL_7
-  // Backlight: day level normally; night level during quiet hours (touch wakes to day level for 60 s)
   {
     int level = aircraftManager.GetBrightness();
-    if (aircraftManager.IsNightQuietHours() && (millis() - lastWakeInteractionMs > 60000)) {
+    if (aircraftManager.IsDisplaySleeping()) {
+      level = 0;
+    } else if (aircraftManager.IsNightQuietHours() && (millis() - lastWakeInteractionMs > 60000)) {
       level = aircraftManager.GetNightBrightness();
     }
     Backlight::SetTarget(level);
@@ -727,46 +833,74 @@ void loop()
 #endif
 
 #ifdef CROWPANEL_7
-  // Only redraw when something visible changed. The radar sweep animates continuously;
-  // static views (board/poster) refresh on events plus a 250 ms heartbeat for clocks/altitudes.
+  // Only redraw when something visible changed. In radar view, sweep-only ticks
+  // lock to 30 FPS (33 ms cadence) and push only the 416x416 radar scope.
+  bool radarOnlyTick = false;
+  bool toolbarOnlyTick = false;
   {
     static uint32_t lastSig = 0xFFFFFFFFu;
-    static unsigned long lastDrawMs = 0;
+    static uint32_t lastBaseSig = 0xFFFFFFFFu;
+    static unsigned long nextSweepMs = 0;
+    static unsigned long lastFullDrawMs = 0;
     const unsigned long nowMs = millis();
     const bool panelOpen = nowMs < brightnessPanelUntilMs;
     const bool pressFeedback = nowMs < g_pressedToolbarUntilMs;
-    const uint32_t sig = aircraftManager.RenderSignature()
-                       ^ (panelOpen ? 0x9E3779B9u : 0u)
+    const uint32_t baseSig = aircraftManager.RenderSignature()
+                           ^ (panelOpen ? 0x9E3779B9u : 0u);
+    const uint32_t sig = baseSig
                        ^ (pressFeedback ? (0x517CC1B7u ^ static_cast<uint32_t>(g_pressedToolbarSlot + 1)) : 0u);
-    const bool due = (aircraftManager.IsAnimatedView() && (nowMs - lastDrawMs) >= 50) ||
-                     g_uiEvent || panelOpen || pressFeedback ||
-                     sig != lastSig || (nowMs - lastDrawMs) >= 250;
+    const unsigned long fullHeartbeatMs = aircraftManager.IsAnimatedView() ? 5000UL : 1000UL;
+    const bool heartbeatDue = (nowMs - lastFullDrawMs) >= fullHeartbeatMs;
+    const bool fullDue = g_uiEvent || sig != lastSig || heartbeatDue;
+    const bool sweepDue = aircraftManager.IsAnimatedView() && !aircraftManager.IsStatsModalOpen() &&
+                          (long)(nowMs - nextSweepMs) >= 0;
     g_uiEvent = false;
-    if (!due) {
-      delay(8);
+    if (!fullDue && !sweepDue) {
+      delay(2);
       return;
     }
+    radarOnlyTick = !fullDue && sweepDue;
+    toolbarOnlyTick = fullDue && (baseSig == lastBaseSig) && !heartbeatDue && (sig != lastSig);
     lastSig = sig;
-    lastDrawMs = nowMs;
+    if (!toolbarOnlyTick) lastBaseSig = baseSig;
+    if (sweepDue || (fullDue && !toolbarOnlyTick)) {
+      if (nextSweepMs == 0 || (long)(nowMs - nextSweepMs) > 66) {
+        nextSweepMs = nowMs + 33;
+      } else {
+        nextSweepMs += 33;
+      }
+    }
+    if (fullDue && !toolbarOnlyTick) lastFullDrawMs = nowMs;
   }
-#endif
 
-  aircraftManager.Draw(backbuffer);
+  if (!toolbarOnlyTick) {
+    aircraftManager.Draw(backbuffer, radarOnlyTick);
+  }
+  if (!radarOnlyTick) {
+    DrawBottomToolbar(backbuffer, aircraftManager.GetTheme());
+    if (!toolbarOnlyTick) configServer.ServiceScreenshot();
+  }
 
-#ifdef CROWPANEL_7
-  DrawBottomToolbar(backbuffer, aircraftManager.GetTheme());
+  if (radarOnlyTick) {
+    tft.setClipRect(RADAR_X, RADAR_Y, RADAR_SIZE, RADAR_SIZE);
+    backbuffer.pushSprite(0, 0);
+    tft.clearClipRect();
+  } else if (toolbarOnlyTick) {
+    tft.setClipRect(0, 430, DISPLAY_WIDTH, DISPLAY_HEIGHT - 430);
+    backbuffer.pushSprite(0, 0);
+    tft.clearClipRect();
+  } else {
+    backbuffer.pushSprite(0, 0);
+  }
+  delay(1);
 #else
+  aircraftManager.Draw(backbuffer);
   drawZoomLevel(backbuffer);
   {
     float v = readBatteryVoltage();
     int level = getBatteryLevel(v);
     drawBatteryIndicator(backbuffer, level);
   }
-#endif
-
   backbuffer.pushSprite(0, 0);
-
-#ifdef CROWPANEL_7
-  delay(20);
 #endif
 }

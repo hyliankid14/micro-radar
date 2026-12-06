@@ -16,6 +16,7 @@
 #include "VectorArt.h"
 #include "MediaCacheManager.h"
 #include "NetWorker.h"
+#include "Ui.h"
 
 class AircraftManager
 {
@@ -55,6 +56,7 @@ public:
         String typeName;
         String badge;
         float distKm = 0.0f;
+        Aircraft snapshot;
     };
 
     struct SpotterStats {
@@ -78,7 +80,7 @@ private:
     double lat = 0.0;
     double lon = 0.0;
     double rad = 1.0;
-    Units units = METRIC;
+    Units units = IMPERIAL;
     String trackingProvider = "adsblol";
 
     DisplayViewMode viewMode = VIEW_RADAR_SPLIT;
@@ -86,15 +88,20 @@ private:
     bool autoCycleViews = false;
     unsigned long lastViewCycleMs = 0;
     bool statsModalOpen = false;
+    bool wifiModalOpen = false;
+    unsigned long wifiResetConfirmUntilMs = 0;
+    bool wifiResetRequested = false;
+    bool displaySleepRequested = false;
 
     String giftTitle = "SKY FRAME";
     String giftSubtitle = "Live Aviation Display";
     int tzOffsetMinutes = 0;
     int dayBrightnessPct = 80;
     int nightBrightnessPct = 10;   // used during night quiet hours; 0 = screen off
-    bool nightDimEnabled = false;
+    bool nightDimEnabled = true;
     int nightStartHour = 23;
     int nightEndHour = 7;
+    bool use24HourClock = true;
 
     String pinnedQuery;
     String pinnedIcao;
@@ -111,6 +118,7 @@ private:
     bool displayInfoText = true;
     bool displayTriangles = true;
     bool displayScanline = true;
+    bool altitudeColorEnabled = true;
 
     unsigned long fetchInterval = 0;
     unsigned long lastFetch = 999999;
@@ -129,6 +137,26 @@ private:
     AirportDatabase* airportDb;
     LGFX& tft;
     MediaCacheManager mediaCache;
+
+#ifdef CROWPANEL_7
+    // Cached static radar scope (rings, crosshairs, range labels) + cached label layout
+    // so 30 FPS sweep frames skip circle fills, sorting, and collision checks.
+    LGFX_Sprite radarBgSpr;
+    bool radarBgValid = false;
+    ThemeId radarBgTheme = THEME_COUNT;
+    double radarBgRad = -1.0;
+    Units radarBgUnits = IMPERIAL;
+
+    struct PlacedRadarLabel {
+        int bx, by, lw, lh;
+        String l1, l2;
+        bool highlight;
+        bool pinned;
+    };
+    std::vector<PlacedRadarLabel> cachedRadarLabels;
+    uint32_t cachedLabelsVer = 0xFFFFFFFFu;
+    unsigned long cachedLabelsMs = 0;
+#endif
 
     // ---- Background networking (all HTTP runs on the NetWorker task) ----
     NetWorker net;
@@ -159,7 +187,10 @@ private:
     void DrawIdleWelcomePanel(LGFX_Sprite& backbuffer, const ThemePalette& theme) const;
     void DrawDepartureBoardView(LGFX_Sprite& backbuffer, const ThemePalette& theme);
     void DrawPortraitPosterView(LGFX_Sprite& backbuffer, const ThemePalette& theme);
+    void DrawBoardingPassView(LGFX_Sprite& backbuffer, const ThemePalette& theme);
+    void DrawAmbientClockView(LGFX_Sprite& backbuffer, const ThemePalette& theme);
     void DrawStatsModal(LGFX_Sprite& backbuffer, const ThemePalette& theme) const;
+    void DrawWifiModal(LGFX_Sprite& backbuffer, const ThemePalette& theme) const;
 
     bool ParseAdsbLolAircraftObj(JsonVariant v, Aircraft& ac) const;
     bool FetchAreaAdsbLol(std::vector<Aircraft>& out);
@@ -206,7 +237,7 @@ public:
     void Initialise();
     void ReloadRuntimeSettings();
     void Update();
-    void Draw(LGFX_Sprite& backbuffer);
+    void Draw(LGFX_Sprite& backbuffer, bool radarOnly = false);
     void DrawFlightDetail(LGFX_Sprite& backbuffer);
     // Monotonic counter: changes when new network data/images arrive (lets the UI redraw only when needed)
     uint32_t ContentVersion() const { return dataVersion + mediaCache.Version(); }
@@ -215,8 +246,10 @@ public:
     // Cheap fingerprint of everything that changes what is on screen besides continuous animation.
     uint32_t RenderSignature() const {
         uint32_t h = static_cast<uint32_t>(viewMode) * 31u + static_cast<uint32_t>(themeId);
-        h = h * 31u + (statsModalOpen ? 1u : 0u);
+        h = h * 31u + (statsModalOpen ? 1u : 0u) + (wifiModalOpen ? 2u : 0u);
+        h = h * 31u + ((millis() < wifiResetConfirmUntilMs) ? 4u : 0u);
         for (size_t i = 0; i < selectedIcao.length(); ++i) h = h * 131u + static_cast<uint8_t>(selectedIcao[i]);
+        for (size_t i = 0; i < pinnedIcao.length(); ++i) h = h * 131u + static_cast<uint8_t>(pinnedIcao[i]);
         h = h * 31u + ContentVersion();
         return h;
     }
@@ -236,20 +269,30 @@ public:
     void CycleTheme();
 
     bool IsStatsModalOpen() const { return statsModalOpen; }
-    void ToggleStatsModal() { statsModalOpen = !statsModalOpen; }
+    void ToggleStatsModal() { statsModalOpen = !statsModalOpen; if (statsModalOpen) wifiModalOpen = false; }
     void CloseStatsModal() { statsModalOpen = false; }
 
+    bool IsWifiModalOpen() const { return wifiModalOpen; }
+    void ToggleWifiModal() { wifiModalOpen = !wifiModalOpen; wifiResetConfirmUntilMs = 0; if (wifiModalOpen) statsModalOpen = false; }
+    void CloseWifiModal() { wifiModalOpen = false; wifiResetConfirmUntilMs = 0; }
+    bool ConsumeWifiResetRequest() { bool r = wifiResetRequested; wifiResetRequested = false; return r; }
+
+    bool IsDisplaySleeping() const { return displaySleepRequested; }
+    void SetDisplaySleep(bool sleep) { displaySleepRequested = sleep; }
+
     void SetPinnedFlightQuery(const String& query, bool persist = true);
+    void TogglePinFlight(const String& icao);
+    const RareCatchEntry* FindRareCatch(const String& icao) const;
     String GetPinnedFlightQuery() const { return pinnedQuery; }
     String GetPinnedIcao() const { return pinnedIcao; }
 
     void SelectNextFlight(int direction = 1);
     bool HandleContentTap(int x, int y);
 
-    float ConvertSpeed(float mps) const { return units == IMPERIAL ? mps * 1.94384f : mps; }
+    float ConvertSpeed(float mps) const { return units == IMPERIAL ? mps * 1.94384f : mps * 3.6f; }
     float ConvertAltitude(float m) const { return units == IMPERIAL ? m * 3.28084f : m; }
     float ConvertDistance(float km) const { return units == IMPERIAL ? km * 0.621371f : km; }
-    String SpeedUnit() const { return units == IMPERIAL ? "kt" : "m/s"; }
+    String SpeedUnit() const { return units == IMPERIAL ? "kt" : "km/h"; }
     String AltUnit() const { return units == IMPERIAL ? "ft" : "m"; }
     String DistUnit() const { return units == IMPERIAL ? "mi" : "km"; }
 
