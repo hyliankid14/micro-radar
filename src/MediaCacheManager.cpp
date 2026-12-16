@@ -4,6 +4,10 @@
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 #include <atomic>
+#ifdef CROWPANEL_7
+#include <SPI.h>
+#include <SD.h>
+#endif
 
 // Decode baseline/progressive JPEGs and PNGs with temporary decoder allocations routed to PSRAM.
 #define STB_IMAGE_IMPLEMENTATION
@@ -16,7 +20,6 @@
 #define STBI_NO_STDIO
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
-#define STBI_NO_FAILURE_STRINGS
 #define STBI_MALLOC(sz)        heap_caps_malloc((sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define STBI_REALLOC(p, newsz) heap_caps_realloc((p), (newsz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define STBI_FREE(p)           heap_caps_free((p))
@@ -212,6 +215,164 @@ void MediaCacheManager::EvictOldestTypePhotoIfNeeded()
     }
 }
 
+void MediaCacheManager::EnsurePsramHeadroom(size_t minFreeBytes)
+{
+    Lock();
+    while (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < minFreeBytes) {
+        auto oldestP = photoCache.end();
+        for (auto it = photoCache.begin(); it != photoCache.end(); ++it) {
+            if (!it->second.pixels565) continue;
+            if (oldestP == photoCache.end() || it->second.lastUsedMs < oldestP->second.lastUsedMs) oldestP = it;
+        }
+        auto oldestT = typePhotoCache.end();
+        for (auto it = typePhotoCache.begin(); it != typePhotoCache.end(); ++it) {
+            if (!it->second.pixels565) continue;
+            if (oldestT == typePhotoCache.end() || it->second.lastUsedMs < oldestT->second.lastUsedMs) oldestT = it;
+        }
+        if (oldestP == photoCache.end() && oldestT == typePhotoCache.end()) break;
+        bool evictPhoto = (oldestT == typePhotoCache.end()) ||
+                          (oldestP != photoCache.end() && oldestP->second.lastUsedMs <= oldestT->second.lastUsedMs);
+        if (evictPhoto) {
+            heap_caps_free(oldestP->second.pixels565);
+            photoCache.erase(oldestP);
+        } else {
+            heap_caps_free(oldestT->second.pixels565);
+            typePhotoCache.erase(oldestT);
+        }
+    }
+    Unlock();
+}
+
+#ifdef CROWPANEL_7
+static SPIClass s_sdSpi(HSPI);
+constexpr int SD_CS_PIN   = 10;
+constexpr int SD_MOSI_PIN = 11;
+constexpr int SD_SCK_PIN  = 12;
+constexpr int SD_MISO_PIN = 13;
+
+struct __attribute__((packed)) SdCacheHeader {
+    char magic[4];      // "MR56"
+    uint16_t width;
+    uint16_t height;
+    char credit[56];    // null-terminated photographer/credit
+};
+static_assert(sizeof(SdCacheHeader) == 64, "SdCacheHeader must be 64 bytes");
+#endif
+
+bool MediaCacheManager::InitSdCard()
+{
+#ifdef CROWPANEL_7
+    s_sdSpi.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
+    if (!SD.begin(SD_CS_PIN, s_sdSpi, 20000000)) {
+        Serial.println("[SD] No microSD card detected (using PSRAM-only cache)");
+        sdAvailable = false;
+        return false;
+    }
+    if (!SD.exists("/cache"))        SD.mkdir("/cache");
+    if (!SD.exists("/cache/photos")) SD.mkdir("/cache/photos");
+    if (!SD.exists("/cache/types"))  SD.mkdir("/cache/types");
+    if (!SD.exists("/cache/logos"))  SD.mkdir("/cache/logos");
+    sdAvailable = true;
+    uint64_t totalMb = SD.totalBytes() / (1024ULL * 1024ULL);
+    uint64_t usedMb  = SD.usedBytes() / (1024ULL * 1024ULL);
+    Serial.printf("[SD] Mounted (%llu MB total, %llu MB used)\n",
+                  static_cast<unsigned long long>(totalMb),
+                  static_cast<unsigned long long>(usedMb));
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool MediaCacheManager::LoadBinFromSd(const String& path, uint16_t*& outPixels565, int expectedW, int expectedH, String& outCredit)
+{
+    outPixels565 = nullptr;
+    outCredit = "";
+#ifdef CROWPANEL_7
+    if (!sdAvailable || !SD.exists(path)) return false;
+
+    File f = SD.open(path, FILE_READ);
+    if (!f) return false;
+
+    SdCacheHeader hdr{};
+    const size_t pixelBytes = static_cast<size_t>(expectedW) * expectedH * sizeof(uint16_t);
+    if (f.size() != sizeof(SdCacheHeader) + pixelBytes ||
+        f.read(reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr)) != sizeof(hdr) ||
+        memcmp(hdr.magic, "MR56", 4) != 0 ||
+        hdr.width != static_cast<uint16_t>(expectedW) ||
+        hdr.height != static_cast<uint16_t>(expectedH)) {
+        f.close();
+        return false;
+    }
+
+    uint16_t* buf = static_cast<uint16_t*>(heap_caps_malloc(pixelBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) {
+        f.close();
+        return false;
+    }
+
+    size_t totalRead = 0;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(buf);
+    while (totalRead < pixelBytes) {
+        int n = f.read(dst + totalRead, min(static_cast<size_t>(16384), pixelBytes - totalRead));
+        if (n <= 0) break;
+        totalRead += static_cast<size_t>(n);
+    }
+    f.close();
+
+    if (totalRead != pixelBytes) {
+        heap_caps_free(buf);
+        return false;
+    }
+
+    hdr.credit[sizeof(hdr.credit) - 1] = '\0';
+    outCredit = String(hdr.credit);
+    outPixels565 = buf;
+    return true;
+#else
+    (void)path; (void)expectedW; (void)expectedH;
+    return false;
+#endif
+}
+
+bool MediaCacheManager::SaveBinToSd(const String& path, const uint16_t* pixels565, int w, int h, const String& credit)
+{
+#ifdef CROWPANEL_7
+    if (!sdAvailable || !pixels565) return false;
+    if (SD.totalBytes() > SD.usedBytes() && (SD.totalBytes() - SD.usedBytes()) < 4ULL * 1024ULL * 1024ULL) {
+        return false; // keep at least 4 MB free
+    }
+
+    File f = SD.open(path, FILE_WRITE);
+    if (!f) return false;
+
+    SdCacheHeader hdr{};
+    memcpy(hdr.magic, "MR56", 4);
+    hdr.width = static_cast<uint16_t>(w);
+    hdr.height = static_cast<uint16_t>(h);
+    snprintf(hdr.credit, sizeof(hdr.credit), "%s", credit.c_str());
+
+    const size_t pixelBytes = static_cast<size_t>(w) * h * sizeof(uint16_t);
+    bool ok = (f.write(reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr)) == sizeof(hdr));
+    if (ok) {
+        size_t totalWritten = 0;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(pixels565);
+        while (totalWritten < pixelBytes) {
+            size_t chunk = min(static_cast<size_t>(16384), pixelBytes - totalWritten);
+            size_t n = f.write(src + totalWritten, chunk);
+            if (n != chunk) { ok = false; break; }
+            totalWritten += n;
+        }
+    }
+    f.close();
+    if (!ok) SD.remove(path);
+    return ok;
+#else
+    (void)path; (void)pixels565; (void)w; (void)h; (void)credit;
+    return false;
+#endif
+}
+
 void MediaCacheManager::EvictOldestLogoIfNeeded()
 {
     // Caller holds the lock
@@ -372,6 +533,11 @@ static uint16_t* DecodeAndScalePhoto565(const uint8_t* imgBytes, size_t imgLen, 
     int decW = 0, decH = 0, comp = 0;
     uint8_t* rgb = stbi_load_from_memory(imgBytes, static_cast<int>(imgLen), &decW, &decH, &comp, 3);
     if (!rgb || decW <= 0 || decH <= 0) {
+        Serial.printf("[MEDIA] stbi fail: %s (len=%u, hdr=%02x %02x %02x %02x)\n",
+            stbi_failure_reason() ? stbi_failure_reason() : "unknown",
+            static_cast<unsigned>(imgLen),
+            imgLen > 0 ? imgBytes[0] : 0, imgLen > 1 ? imgBytes[1] : 0,
+            imgLen > 2 ? imgBytes[2] : 0, imgLen > 3 ? imgBytes[3] : 0);
         if (rgb) stbi_image_free(rgb);
         return nullptr;
     }
@@ -410,7 +576,7 @@ static uint16_t* DecodeAndScalePhoto565(const uint8_t* imgBytes, size_t imgLen, 
 
 void MediaCacheManager::FetchTypePhotoNow(const String& typeCode, const String& typeFullName)
 {
-    if (WiFi.status() != WL_CONNECTED || typeCode.isEmpty() || typeFullName.isEmpty()) return;
+    if (typeCode.isEmpty() || typeFullName.isEmpty()) return;
 
     Lock();
     auto existing = typePhotoCache.find(typeCode);
@@ -419,6 +585,31 @@ void MediaCacheManager::FetchTypePhotoNow(const String& typeCode, const String& 
         return;
     }
     Unlock();
+
+    const String sdPath = "/cache/types/" + typeCode + ".bin";
+    {
+        uint16_t* sdBuf = nullptr;
+        String sdCredit;
+        EnsurePsramHeadroom(500000);
+        if (LoadBinFromSd(sdPath, sdBuf, PHOTO_CACHE_W, PHOTO_CACHE_H, sdCredit)) {
+            Lock();
+            EvictOldestTypePhotoIfNeeded();
+            CachedPhoto& e = typePhotoCache[typeCode];
+            if (e.pixels565) heap_caps_free(e.pixels565);
+            e.valid = true;
+            e.isRepresentative = true;
+            e.pixels565 = sdBuf;
+            e.photographer = sdCredit.isEmpty() ? String("Type photo") : sdCredit;
+            e.failCount = 0;
+            e.lastUsedMs = millis();
+            version = version + 1;
+            Unlock();
+            Serial.printf("[SD] loaded type photo %s\n", typeCode.c_str());
+            return;
+        }
+    }
+
+    if (WiFi.status() != WL_CONNECTED) return;
 
     HTTPClient http;
     http.setConnectTimeout(3500);
@@ -469,12 +660,15 @@ void MediaCacheManager::FetchTypePhotoNow(const String& typeCode, const String& 
         return;
     }
 
+    EnsurePsramHeadroom(1200000);
     uint16_t* buf565 = DecodeAndScalePhoto565(imgBytes, imgLen, PHOTO_CACHE_W, PHOTO_CACHE_H);
     heap_caps_free(imgBytes);
     if (!buf565) {
         RecordTypePhotoFailure(typeCode, false);
         return;
     }
+
+    SaveBinToSd(sdPath, buf565, PHOTO_CACHE_W, PHOTO_CACHE_H, "Type photo");
 
     Lock();
     EvictOldestTypePhotoIfNeeded();
@@ -494,6 +688,30 @@ void MediaCacheManager::FetchTypePhotoNow(const String& typeCode, const String& 
 
 void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String& reg, const String& typeCode, const String& typeFullName)
 {
+    const String sdPath = "/cache/photos/" + icao24 + ".bin";
+    {
+        uint16_t* sdBuf = nullptr;
+        String sdCredit;
+        EnsurePsramHeadroom(500000);
+        if (LoadBinFromSd(sdPath, sdBuf, PHOTO_CACHE_W, PHOTO_CACHE_H, sdCredit)) {
+            Lock();
+            EvictOldestPhotoIfNeeded();
+            CachedPhoto& e = photoCache[icao24];
+            if (e.pixels565) heap_caps_free(e.pixels565);
+            e.valid = true;
+            e.triedWithReg = true;
+            e.isRepresentative = false;
+            e.pixels565 = sdBuf;
+            e.photographer = sdCredit;
+            e.failCount = 0;
+            e.lastUsedMs = millis();
+            version = version + 1;
+            Unlock();
+            Serial.printf("[SD] loaded photo %s (by %s)\n", icao24.c_str(), sdCredit.c_str());
+            return;
+        }
+    }
+
     if (WiFi.status() != WL_CONNECTED) return; // try again later without penalty
 
     String thumbUrl;
@@ -509,10 +727,11 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
         http.setTimeout(5000);
         if (!http.begin(url)) return false;
         http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
+        http.addHeader("Accept", "application/json");
         int code = http.GET();
-        if (code == 429) {
-            s_planespottersCooldownUntilMs.store(millis() + 60000UL);
-            Serial.println("[MEDIA] planespotters HTTP 429; cooling down 60s");
+        if (code == 429 || code == 403) {
+            s_planespottersCooldownUntilMs.store(millis() + (code == 429 ? 60000UL : 30000UL));
+            Serial.printf("[MEDIA] planespotters HTTP %d; cooling down\n", code);
             http.end();
             return false;
         }
@@ -595,14 +814,20 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
         return;
     }
 
+    EnsurePsramHeadroom(1200000);
     uint16_t* buf565 = DecodeAndScalePhoto565(jpgBytes, jpgLen, PHOTO_CACHE_W, PHOTO_CACHE_H);
     heap_caps_free(jpgBytes);
 
     if (!buf565) {
         Serial.printf("[MEDIA] Image decode failed for %s\n", icao24.c_str());
         RecordPhotoFailure(icao24, false, !reg.isEmpty());
+        if (!typeCode.isEmpty() && !typeFullName.isEmpty() && typeFullName != "Type unknown") {
+            FetchTypePhotoNow(typeCode, typeFullName);
+        }
         return;
     }
+
+    SaveBinToSd(sdPath, buf565, PHOTO_CACHE_W, PHOTO_CACHE_H, photographer);
 
     Lock();
     EvictOldestPhotoIfNeeded();
@@ -623,6 +848,26 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
 
 void MediaCacheManager::FetchCarrierLogoNow(const String& iata)
 {
+    const String sdPath = "/cache/logos/" + iata + ".bin";
+    {
+        uint16_t* sdBuf = nullptr;
+        String sdCredit;
+        if (LoadBinFromSd(sdPath, sdBuf, LOGO_CACHE_W, LOGO_CACHE_H, sdCredit)) {
+            Lock();
+            EvictOldestLogoIfNeeded();
+            CachedLogo& e = logoCache[iata];
+            if (e.pixels565) heap_caps_free(e.pixels565);
+            e.valid = true;
+            e.pixels565 = sdBuf;
+            e.failCount = 0;
+            e.lastUsedMs = millis();
+            version = version + 1;
+            Unlock();
+            Serial.printf("[SD] loaded logo %s\n", iata.c_str());
+            return;
+        }
+    }
+
     if (WiFi.status() != WL_CONNECTED) return;
 
     // Source chain: Aviasales CDN first, Kiwi as fallback
@@ -677,6 +922,8 @@ void MediaCacheManager::FetchCarrierLogoNow(const String& iata)
         }
         memcpy(buf565, decodeSpr.getBuffer(), pixelBytes);
         decodeSpr.deleteSprite();
+
+        SaveBinToSd(sdPath, buf565, LOGO_CACHE_W, LOGO_CACHE_H, iata);
 
         Lock();
         EvictOldestLogoIfNeeded();

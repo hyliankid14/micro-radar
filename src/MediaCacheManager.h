@@ -42,9 +42,9 @@ public:
     };
 
 private:
-    static constexpr size_t MAX_CACHED_PHOTOS = 18;
-    static constexpr size_t MAX_CACHED_TYPE_PHOTOS = 16;
-    static constexpr size_t MAX_CACHED_LOGOS  = 32;
+    static constexpr size_t MAX_CACHED_PHOTOS = 6;
+    static constexpr size_t MAX_CACHED_TYPE_PHOTOS = 6;
+    static constexpr size_t MAX_CACHED_LOGOS  = 20;
     static constexpr uint8_t MAX_TRIES = 3;
 
     std::map<String, CachedPhoto> photoCache;
@@ -53,6 +53,7 @@ private:
     SemaphoreHandle_t mutex = nullptr;
     NetWorker* worker = nullptr;
     bool mediaEnabled = true;
+    bool sdAvailable = false;
     volatile uint32_t version = 0; // bumps whenever a new image lands (drives redraws)
 
     void Lock() const { if (mutex) xSemaphoreTake(mutex, portMAX_DELAY); }
@@ -65,6 +66,10 @@ private:
     void EvictOldestPhotoIfNeeded();
     void EvictOldestTypePhotoIfNeeded();
     void EvictOldestLogoIfNeeded();
+    void EnsurePsramHeadroom(size_t minFreeBytes);
+
+    bool LoadBinFromSd(const String& path, uint16_t*& outPixels565, int expectedW, int expectedH, String& outCredit);
+    bool SaveBinToSd(const String& path, const uint16_t* pixels565, int w, int h, const String& credit);
 
     void FetchAircraftPhotoNow(const String& icao24, const String& reg, const String& typeCode, const String& typeFullName);
     void FetchTypePhotoNow(const String& typeCode, const String& typeFullName);
@@ -79,6 +84,8 @@ public:
     ~MediaCacheManager();
 
     void Begin(NetWorker* netWorker) { worker = netWorker; }
+    bool InitSdCard();
+    bool IsSdAvailable() const { return sdAvailable; }
     void SetMediaEnabled(bool enabled) { mediaEnabled = enabled; }
     bool IsMediaEnabled() const { return mediaEnabled; }
     uint32_t Version() const { return version; }

@@ -111,6 +111,7 @@ void AircraftManager::Initialise()
 {
     ReloadRuntimeSettings();
     if (!resultMutex) resultMutex = xSemaphoreCreateMutex();
+    mediaCache.InitSdCard();
     net.Begin();
     mediaCache.Begin(&net);
 }
@@ -201,8 +202,8 @@ void AircraftManager::ReloadRuntimeSettings()
         fetchInterval = MS_PER_DAY / dailyRequestBudget;
     } else {
         trackingProvider = "adsblol";
-        // ~15 second refresh interval for smooth live tracking on adsb.lol
-        fetchInterval = 15000;
+        // ~25 second refresh interval (TrackedAircraft interpolates smoothly between polls)
+        fetchInterval = 25000;
     }
 
     Serial.printf("[INIT] View=%s, Theme=%s, Provider=%s, Interval=%lums\n",
@@ -1940,13 +1941,11 @@ void AircraftManager::DrawAmbientClockView(LGFX_Sprite& buf, const ThemePalette&
     char timeBuf[24] = "--:--";
     char ampmBuf[8] = "";
     char dateBuf[48] = "Syncing clock...";
-    char utcBuf[24] = "UTC --:--";
 
     if (nowUtc > 1700000000) {
         time_t localT = nowUtc + (tzOffsetMinutes * 60);
-        struct tm tmbuf, utcbuf;
+        struct tm tmbuf;
         gmtime_r(&localT, &tmbuf);
-        gmtime_r(&nowUtc, &utcbuf);
         if (use24HourClock) {
             strftime(timeBuf, sizeof(timeBuf), "%H:%M", &tmbuf);
         } else {
@@ -1954,14 +1953,13 @@ void AircraftManager::DrawAmbientClockView(LGFX_Sprite& buf, const ThemePalette&
             strftime(ampmBuf, sizeof(ampmBuf), "%p", &tmbuf);
         }
         strftime(dateBuf, sizeof(dateBuf), "%A, %d %B %Y", &tmbuf);
-        strftime(utcBuf, sizeof(utcBuf), "ZULU %H:%M UTC", &utcbuf);
     }
 
     // Smooth anti-aliased 96px B612 typography
     Ui::SetFont(buf, FONT_CLOCK);
     buf.setTextSize(1);
     buf.setTextColor(theme.textPrimary);
-    const int clockY = by + 72;
+    const int clockY = by + 84;
     const int clockCenterX = bx + bw / 2 - (ampmBuf[0] ? 26 : 0);
     const int timeW = static_cast<int>(buf.textWidth(timeBuf));
     buf.drawCentreString(timeBuf, clockCenterX, clockY);
@@ -1973,9 +1971,7 @@ void AircraftManager::DrawAmbientClockView(LGFX_Sprite& buf, const ThemePalette&
 
     Ui::SetFont(buf, FONT_MD);
     buf.setTextColor(theme.textSecondary);
-    buf.drawCentreString(dateBuf, bx + bw / 2, by + 194);
-
-    Ui::DrawPill(buf, bx + bw / 2 - 74, by + 228, 24, utcBuf, theme.bgSecondary, theme.borderSecondary, theme.textMuted, 148);
+    buf.drawCentreString(dateBuf, bx + bw / 2, by + 208);
 
     // Bottom Nearest Overhead Flight Strip (y = 302 .. 410)
     const int sy = by + 294;
@@ -2642,10 +2638,10 @@ void AircraftManager::SelectFlight(const String& icao24)
     }
     if (acPtr) {
         AircraftTypeInfo ti = AviationCatalog::LookupAircraftType(acPtr->typeCode, acPtr->typeDescription, acPtr->emitterCategory);
-        mediaCache.RequestAircraftPhoto(icao24, acPtr->registration, NetWorker::PRIO_VISIBLE, ti.code, ti.fullName);
+        mediaCache.RequestAircraftPhoto(icao24, acPtr->registration, NetWorker::PRIO_URGENT, ti.code, ti.fullName);
         AirlineInfo airline = AviationCatalog::LookupAirlineInfo(acPtr->callsign, acPtr->operatorName);
         if (airline.matched) {
-            mediaCache.RequestCarrierLogo(airline.iata);
+            mediaCache.RequestCarrierLogo(airline.iata, NetWorker::PRIO_URGENT);
         }
     }
 }
@@ -2723,6 +2719,7 @@ bool AircraftManager::ParseAdsbLolAircraftObj(JsonVariant v, Aircraft& ac) const
 }
 
 static std::atomic<unsigned long> s_adsbLolCooldownUntilMs{0};
+static std::atomic<unsigned long> s_adsbFiCooldownUntilMs{0};
 
 bool AircraftManager::FetchAreaAdsbLol(std::vector<Aircraft>& out)
 {
@@ -2732,30 +2729,33 @@ bool AircraftManager::FetchAreaAdsbLol(std::vector<Aircraft>& out)
     char url[160];
     HttpResult result;
     const unsigned long now = millis();
-    const bool inCooldown = (long)(now - s_adsbLolCooldownUntilMs.load()) < 0;
+    const bool lolInCooldown = (long)(now - s_adsbLolCooldownUntilMs.load()) < 0;
+    const bool fiInCooldown  = (long)(now - s_adsbFiCooldownUntilMs.load()) < 0;
 
-    if (!inCooldown) {
+    if (!lolInCooldown) {
         snprintf(url, sizeof(url), "https://api.adsb.lol/v2/lat/%.6f/lon/%.6f/dist/%d", lat, lon, distNm);
         result = http.Get(url);
-        if (result.statusCode == 429) {
+        if (!result.success || result.statusCode != 200) {
             s_adsbLolCooldownUntilMs.store(now + 60000UL);
-            Serial.println("[WARN] adsb.lol HTTP 429; cooling down 60s and falling back to adsb.fi");
-        } else if (!result.success || result.statusCode != 200) {
-            Serial.printf("[WARN] adsb.lol HTTP %d: %s; trying adsb.fi\n", result.statusCode, result.errorMessage.c_str());
+            Serial.printf("[WARN] adsb.lol HTTP %d (%s); cooling down 60s\n", result.statusCode, result.errorMessage.c_str());
         }
     }
 
-    if (inCooldown || !result.success || result.statusCode != 200) {
+    if ((lolInCooldown || !result.success || result.statusCode != 200) && !fiInCooldown) {
         snprintf(url, sizeof(url), "https://opendata.adsb.fi/api/v2/lat/%.6f/lon/%.6f/dist/%d", lat, lon, distNm);
         result = http.Get(url);
         if (!result.success || result.statusCode != 200) {
-            Serial.printf("[WARN] adsb.fi HTTP %d: %s; trying airplanes.live\n", result.statusCode, result.errorMessage.c_str());
-            snprintf(url, sizeof(url), "https://api.airplanes.live/v2/point/%.6f/%.6f/%d", lat, lon, distNm);
-            result = http.Get(url);
-            if (!result.success || result.statusCode != 200) {
-                Serial.printf("[WARN] airplanes.live HTTP %d: %s\n", result.statusCode, result.errorMessage.c_str());
-                return false;
-            }
+            s_adsbFiCooldownUntilMs.store(now + 60000UL);
+            Serial.printf("[WARN] adsb.fi HTTP %d (%s); cooling down 60s\n", result.statusCode, result.errorMessage.c_str());
+        }
+    }
+
+    if (!result.success || result.statusCode != 200) {
+        snprintf(url, sizeof(url), "https://api.airplanes.live/v2/point/%.6f/%.6f/%d", lat, lon, distNm);
+        result = http.Get(url);
+        if (!result.success || result.statusCode != 200) {
+            Serial.printf("[WARN] airplanes.live HTTP %d: %s\n", result.statusCode, result.errorMessage.c_str());
+            return false;
         }
     }
 
