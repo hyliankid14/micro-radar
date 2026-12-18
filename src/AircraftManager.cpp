@@ -8,7 +8,24 @@
 #include "DrawHelpers.h"
 
 #include <ArduinoJson.h>
+#include <esp_heap_caps.h>
 #include "models/Aircraft.h"
+
+namespace {
+struct PsramJsonAllocator : ArduinoJson::Allocator {
+    void* allocate(size_t size) override {
+        void* p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        return p ? p : malloc(size);
+    }
+    void deallocate(void* ptr) override {
+        free(ptr);
+    }
+    void* reallocate(void* ptr, size_t new_size) override {
+        void* p = heap_caps_realloc(ptr, new_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        return p ? p : realloc(ptr, new_size);
+    }
+};
+} // namespace
 
 static int DrawWrappedText(LGFX_Sprite& buf, int x, int y, const String& text, int maxWidth, int lineHeight, int maxLines = 2)
 {
@@ -75,7 +92,6 @@ static String FormatAltCompact(float altMeters, AircraftManager::Units u, bool o
     if (onGround || conv < 0.0f) conv = 0.0f;
     if (u == AircraftManager::IMPERIAL) {
         long ft = static_cast<long>(std::lround(conv / 25.0f) * 25.0f);
-        if (ft >= 18000) return "FL" + String(ft / 100);
         return FormatCommaInt(ft) + " ft";
     }
     return FormatCommaInt(static_cast<long>(std::lround(conv))) + " m";
@@ -2459,6 +2475,19 @@ static bool IsRoutePlausibleForPosition(
         return false;
     }
 
+    // Reversed-route guard: climbing out near supposed destination, or descending near supposed origin
+    if (toArr < 45.0f && altM > 0.0f && altM < 4500.0f && vRateMps > 1.5f && fromDep > 80.0f) {
+        return false;
+    }
+    if (fromDep < 45.0f && altM > 0.0f && altM < 4500.0f && vRateMps < -1.5f && toArr > 80.0f) {
+        return false;
+    }
+    if (toArr > 8.0f && toArr < 65.0f && vRateMps > 1.0f && velocityMps > 40.0f) {
+        const float brgToArr = AviationCatalog::ComputeBearingDeg(curLat, curLon, d.arrLat, d.arrLon);
+        float diff = fabsf(fmodf(trueTrack - brgToArr + 540.0f, 360.0f) - 180.0f);
+        if (diff > 100.0f) return false;
+    }
+
     // If well clear of departure and destination, reject routes flying >95 deg away from destination
     if (fromDep > 35.0f && toArr > 60.0f && velocityMps > 40.0f) {
         const float brgToArr = AviationCatalog::ComputeBearingDeg(curLat, curLon, d.arrLat, d.arrLon);
@@ -2483,6 +2512,51 @@ static void ClearRouteFields(AircraftManager::FlightDetail& d)
     d.loaded = false;
 }
 
+static void SwapRouteEndpoints(AircraftManager::FlightDetail& d)
+{
+    std::swap(d.departureAirport, d.arrivalAirport);
+    std::swap(d.departureAirportFull, d.arrivalAirportFull);
+    std::swap(d.departureCity, d.arrivalCity);
+    std::swap(d.depLat, d.arrLat);
+    std::swap(d.depLon, d.arrLon);
+}
+
+static bool TryAcceptOrFlipRoute(
+    AircraftManager::FlightDetail& d,
+    float curLat, float curLon,
+    float curTrack, float curVel,
+    float curAlt, float curVRate,
+    const String& callsign, const char* sourceTag)
+{
+    if (!d.loaded) return false;
+    if (IsRoutePlausibleForPosition(d, curLat, curLon, curTrack, curVel, curAlt, curVRate)) {
+        return true;
+    }
+
+    // Check if the route is simply the reversed return leg (e.g. HER->MAN while climbing out of MAN)
+    if ((d.depLat != 0.0f || d.depLon != 0.0f) && (d.arrLat != 0.0f || d.arrLon != 0.0f) &&
+        (curLat != 0.0f || curLon != 0.0f)) {
+        AircraftManager::FlightDetail flipped = d;
+        SwapRouteEndpoints(flipped);
+        if (IsRoutePlausibleForPosition(flipped, curLat, curLon, curTrack, curVel, curAlt, curVRate)) {
+            const float fromDep = AviationCatalog::ComputeDistanceKm(flipped.depLat, flipped.depLon, curLat, curLon);
+            const float toArr   = AviationCatalog::ComputeDistanceKm(curLat, curLon, flipped.arrLat, flipped.arrLon);
+            const float routeKm = AviationCatalog::ComputeDistanceKm(flipped.depLat, flipped.depLon, flipped.arrLat, flipped.arrLon);
+            if (fromDep < 65.0f || toArr < 65.0f || (fromDep + toArr) <= (routeKm * 1.15f + 100.0f)) {
+                d = flipped;
+                Serial.printf("[ROUTE] Flipped reversed %s route %s -> %s -> %s\n",
+                    sourceTag, callsign.c_str(), d.departureAirport.c_str(), d.arrivalAirport.c_str());
+                return true;
+            }
+        }
+    }
+
+    Serial.printf("[ROUTE] Rejected implausible %s route %s: %s -> %s\n",
+        sourceTag, callsign.c_str(), d.departureAirport.c_str(), d.arrivalAirport.c_str());
+    ClearRouteFields(d);
+    return false;
+}
+
 void AircraftManager::RequestFlightDetail(const String& icao, bool allowAirlabs, int prio)
 {
     auto trackedIt = trackedAircraft.find(icao);
@@ -2504,24 +2578,22 @@ void AircraftManager::RequestFlightDetail(const String& icao, bool allowAirlabs,
         bool adsbdbRejected = false;
         if (!callsign.isEmpty() || needAirframe) {
             FetchFlightDetailAdsbdb(callsign, icao, needAirframe, d);
-            if (d.loaded && !IsRoutePlausibleForPosition(d, curLat, curLon, curTrack, curVel, curAlt, curVRate)) {
-                Serial.printf("[ROUTE] Rejected implausible adsbdb route %s: %s -> %s\n",
-                    callsign.c_str(), d.departureAirport.c_str(), d.arrivalAirport.c_str());
-                ClearRouteFields(d);
+            if (d.loaded && !TryAcceptOrFlipRoute(d, curLat, curLon, curTrack, curVel, curAlt, curVRate, callsign, "adsbdb")) {
                 adsbdbRejected = true;
             }
             if (!d.loaded && !adsbdbRejected && !callsign.isEmpty()) {
                 FetchFlightDetailHexdb(callsign, d);
-                if (d.loaded && !IsRoutePlausibleForPosition(d, curLat, curLon, curTrack, curVel, curAlt, curVRate)) {
-                    Serial.printf("[ROUTE] Rejected implausible hexdb route %s: %s -> %s\n",
-                        callsign.c_str(), d.departureAirport.c_str(), d.arrivalAirport.c_str());
-                    ClearRouteFields(d);
+                if (d.loaded) {
+                    TryAcceptOrFlipRoute(d, curLat, curLon, curTrack, curVel, curAlt, curVRate, callsign, "hexdb");
                 }
             }
         }
         if (!d.loaded && !airlabsKey.isEmpty()) {
             if (FetchFlightDetailAirlabs(icao, callsign, d)) {
                 d.loaded = !d.departureAirport.isEmpty() || !d.arrivalAirport.isEmpty();
+                if (d.loaded) {
+                    TryAcceptOrFlipRoute(d, curLat, curLon, curTrack, curVel, curAlt, curVRate, callsign, "airlabs");
+                }
             }
         }
         d.attempted = true;
@@ -2537,6 +2609,13 @@ void AircraftManager::PopulateFlightDetail(const String& icao, bool allowAirlabs
 {
     auto cached = flightDetailCache.find(icao);
     if (cached != flightDetailCache.end() && cached->second.attempted) {
+        if (cached->second.loaded) {
+            auto tIt = trackedAircraft.find(icao);
+            if (tIt != trackedAircraft.end()) {
+                const auto& st = tIt->second.state;
+                TryAcceptOrFlipRoute(cached->second, st.latitude, st.longitude, st.trueTrack, st.velocity, st.baroAltitude, st.verticalRate, st.callsign, "cache");
+            }
+        }
         selectedDetail = cached->second;
         return;
     }
@@ -2588,6 +2667,18 @@ void AircraftManager::ApplyNetworkResults()
         }
         dataVersion++;
         Serial.printf("[RADAR] %d aircraft tracked\n", (int)trackedAircraft.size());
+    }
+
+    // Re-validate cached routes as aircraft climb/descend away from or toward airports
+    for (auto& [icao, cached] : flightDetailCache) {
+        if (!cached.loaded) continue;
+        auto tIt = trackedAircraft.find(icao);
+        if (tIt == trackedAircraft.end()) continue;
+        const auto& st = tIt->second.state;
+        TryAcceptOrFlipRoute(cached, st.latitude, st.longitude, st.trueTrack, st.velocity, st.baroAltitude, st.verticalRate, st.callsign, "recheck");
+        if (icao == selectedIcao) {
+            selectedDetail = cached;
+        }
     }
 
     if (havePinned) ApplyPinnedAircraft(pinned);
@@ -2759,7 +2850,8 @@ bool AircraftManager::FetchAreaAdsbLol(std::vector<Aircraft>& out)
         }
     }
 
-    JsonDocument doc;
+    PsramJsonAllocator psramAlloc;
+    JsonDocument doc(&psramAlloc);
     DeserializationError parseError = deserializeJson(doc, result.response);
     if (parseError) {
         Serial.printf("[WARN] ADS-B JSON parse failed: %s\n", parseError.c_str());
@@ -2955,7 +3047,8 @@ bool AircraftManager::FetchAreaOpenSky(std::vector<Aircraft>& out)
         return false;
     }
 
-    JsonDocument doc;
+    PsramJsonAllocator psramAlloc;
+    JsonDocument doc(&psramAlloc);
     DeserializationError parseError = deserializeJson(doc, result.response);
     if (parseError) return false;
 
@@ -3191,6 +3284,8 @@ String AircraftManager::BuildStatusJson() const
     doc["distUnit"] = DistUnit();
     doc["altUnit"] = AltUnit();
     doc["speedUnit"] = SpeedUnit();
+    doc["freeHeap"] = ESP.getFreeHeap();
+    doc["minFreeHeap"] = ESP.getMinFreeHeap();
 
     JsonArray arr = doc["flights"].to<JsonArray>();
     auto sorted = GetSortedActiveFlights();

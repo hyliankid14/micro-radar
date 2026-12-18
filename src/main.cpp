@@ -708,6 +708,23 @@ void loop()
   zoomRadius = aircraftManager.getRadius();
 
   {
+    static unsigned long wifiLostSinceMs = 0;
+    static unsigned long lastReconnectAttemptMs = 0;
+    const unsigned long wNow = millis();
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiLostSinceMs = 0;
+    } else {
+      if (wifiLostSinceMs == 0) wifiLostSinceMs = wNow;
+      if (wNow - wifiLostSinceMs >= 30000UL && wNow - lastReconnectAttemptMs >= 30000UL) {
+        lastReconnectAttemptMs = wNow;
+        Serial.println("[WIFI] Connection lost >30s; forcing reconnect");
+        WiFi.disconnect(false);
+        WiFi.reconnect();
+      }
+    }
+  }
+
+  {
     static unsigned long touchDownMs = 0;
     static int lastTouchX = 0, lastTouchY = 0;
     static bool wasTouching = false;

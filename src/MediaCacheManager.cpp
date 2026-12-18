@@ -251,7 +251,7 @@ constexpr int SD_SCK_PIN  = 12;
 constexpr int SD_MISO_PIN = 13;
 
 struct __attribute__((packed)) SdCacheHeader {
-    char magic[4];      // "MR56"
+    char magic[4];      // "MR60"
     uint16_t width;
     uint16_t height;
     char credit[56];    // null-terminated photographer/credit
@@ -298,7 +298,7 @@ bool MediaCacheManager::LoadBinFromSd(const String& path, uint16_t*& outPixels56
     const size_t pixelBytes = static_cast<size_t>(expectedW) * expectedH * sizeof(uint16_t);
     if (f.size() != sizeof(SdCacheHeader) + pixelBytes ||
         f.read(reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr)) != sizeof(hdr) ||
-        memcmp(hdr.magic, "MR56", 4) != 0 ||
+        memcmp(hdr.magic, "MR60", 4) != 0 ||
         hdr.width != static_cast<uint16_t>(expectedW) ||
         hdr.height != static_cast<uint16_t>(expectedH)) {
         f.close();
@@ -347,7 +347,7 @@ bool MediaCacheManager::SaveBinToSd(const String& path, const uint16_t* pixels56
     if (!f) return false;
 
     SdCacheHeader hdr{};
-    memcpy(hdr.magic, "MR56", 4);
+    memcpy(hdr.magic, "MR60", 4);
     hdr.width = static_cast<uint16_t>(w);
     hdr.height = static_cast<uint16_t>(h);
     snprintf(hdr.credit, sizeof(hdr.credit), "%s", credit.c_str());
@@ -394,6 +394,14 @@ void MediaCacheManager::EvictOldestLogoIfNeeded()
 void MediaCacheManager::RecordPhotoFailure(const String& key, bool permanent, bool hadReg)
 {
     Lock();
+    if (photoCache.find(key) == photoCache.end() && photoCache.size() >= 128) {
+        auto oldest = photoCache.end();
+        for (auto it = photoCache.begin(); it != photoCache.end(); ++it) {
+            if (it->second.pixels565) continue;
+            if (oldest == photoCache.end() || it->second.lastUsedMs < oldest->second.lastUsedMs) oldest = it;
+        }
+        if (oldest != photoCache.end()) photoCache.erase(oldest);
+    }
     CachedPhoto& e = photoCache[key];
     e.valid = false;
     e.triedWithReg = e.triedWithReg || hadReg;
@@ -406,6 +414,14 @@ void MediaCacheManager::RecordPhotoFailure(const String& key, bool permanent, bo
 void MediaCacheManager::RecordTypePhotoFailure(const String& key, bool permanent)
 {
     Lock();
+    if (typePhotoCache.find(key) == typePhotoCache.end() && typePhotoCache.size() >= 64) {
+        auto oldest = typePhotoCache.end();
+        for (auto it = typePhotoCache.begin(); it != typePhotoCache.end(); ++it) {
+            if (it->second.pixels565) continue;
+            if (oldest == typePhotoCache.end() || it->second.lastUsedMs < oldest->second.lastUsedMs) oldest = it;
+        }
+        if (oldest != typePhotoCache.end()) typePhotoCache.erase(oldest);
+    }
     CachedPhoto& e = typePhotoCache[key];
     e.valid = false;
     e.isRepresentative = true;
@@ -418,6 +434,14 @@ void MediaCacheManager::RecordTypePhotoFailure(const String& key, bool permanent
 void MediaCacheManager::RecordLogoFailure(const String& key, bool permanent)
 {
     Lock();
+    if (logoCache.find(key) == logoCache.end() && logoCache.size() >= 128) {
+        auto oldest = logoCache.end();
+        for (auto it = logoCache.begin(); it != logoCache.end(); ++it) {
+            if (it->second.pixels565) continue;
+            if (oldest == logoCache.end() || it->second.lastUsedMs < oldest->second.lastUsedMs) oldest = it;
+        }
+        if (oldest != logoCache.end()) logoCache.erase(oldest);
+    }
     CachedLogo& e = logoCache[key];
     e.valid = false;
     e.failCount = permanent ? MAX_TRIES : static_cast<uint8_t>(e.failCount + 1);
@@ -508,6 +532,7 @@ void MediaCacheManager::RequestCarrierLogo(const String& iata, int prio)
 }
 
 static std::atomic<unsigned long> s_planespottersCooldownUntilMs{0};
+static std::atomic<unsigned long> s_planespottersLastReqMs{0};
 
 static String UrlEncodeTitle(const String& title)
 {
@@ -528,8 +553,9 @@ static String UrlEncodeTitle(const String& title)
     return out;
 }
 
-static uint16_t* DecodeAndScalePhoto565(const uint8_t* imgBytes, size_t imgLen, int targetW, int targetH)
+static uint16_t* DecodeAndScalePhoto565(const uint8_t* imgBytes, size_t imgLen, int targetW, int targetH, int minSrcWidth = 0, bool* outTooSmall = nullptr)
 {
+    if (outTooSmall) *outTooSmall = false;
     int decW = 0, decH = 0, comp = 0;
     uint8_t* rgb = stbi_load_from_memory(imgBytes, static_cast<int>(imgLen), &decW, &decH, &comp, 3);
     if (!rgb || decW <= 0 || decH <= 0) {
@@ -539,6 +565,12 @@ static uint16_t* DecodeAndScalePhoto565(const uint8_t* imgBytes, size_t imgLen, 
             imgLen > 0 ? imgBytes[0] : 0, imgLen > 1 ? imgBytes[1] : 0,
             imgLen > 2 ? imgBytes[2] : 0, imgLen > 3 ? imgBytes[3] : 0);
         if (rgb) stbi_image_free(rgb);
+        return nullptr;
+    }
+    if (minSrcWidth > 0 && decW < minSrcWidth) {
+        Serial.printf("[MEDIA] skipping low-res %dx%d thumbnail (< %dpx)\n", decW, decH, minSrcWidth);
+        stbi_image_free(rgb);
+        if (outTooSmall) *outTooSmall = true;
         return nullptr;
     }
 
@@ -555,18 +587,48 @@ static uint16_t* DecodeAndScalePhoto565(const uint8_t* imgBytes, size_t imgLen, 
     const float srcX0 = (decW - srcVisW) * 0.5f;
     const float srcY0 = (decH - srcVisH) * 0.5f;
 
+    // 4x4 ordered Bayer dithering matrix (scaled to +/-3..4 LSBs) to eliminate RGB565 sky banding
+    static constexpr int8_t kBayer4x4[4][4] = {
+        { -4,  2, -3,  3 },
+        {  4, -2,  3, -1 },
+        { -2,  4, -4,  2 },
+        {  2, -4,  1, -3 }
+    };
+
     for (int dy = 0; dy < targetH; ++dy) {
-        int sy = static_cast<int>(srcY0 + (dy + 0.5f) / coverScale);
-        if (sy < 0) sy = 0;
-        if (sy >= decH) sy = decH - 1;
-        const uint8_t* srcRow = rgb + (sy * decW) * 3;
+        float syf = srcY0 + (dy + 0.5f) / coverScale - 0.5f;
+        if (syf < 0.0f) syf = 0.0f;
+        if (syf > decH - 1.001f) syf = decH - 1.001f;
+        int sy0 = static_cast<int>(syf);
+        int sy1 = min(sy0 + 1, decH - 1);
+        float fy = syf - sy0;
+        const uint8_t* row0 = rgb + (sy0 * decW) * 3;
+        const uint8_t* row1 = rgb + (sy1 * decW) * 3;
         uint16_t* dstRow = buf565 + dy * targetW;
+        const int8_t* bayerRow = kBayer4x4[dy & 3];
         for (int dx = 0; dx < targetW; ++dx) {
-            int sx = static_cast<int>(srcX0 + (dx + 0.5f) / coverScale);
-            if (sx < 0) sx = 0;
-            if (sx >= decW) sx = decW - 1;
-            const uint8_t* p = srcRow + sx * 3;
-            uint16_t c = static_cast<uint16_t>(((p[0] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[2] >> 3));
+            float sxf = srcX0 + (dx + 0.5f) / coverScale - 0.5f;
+            if (sxf < 0.0f) sxf = 0.0f;
+            if (sxf > decW - 1.001f) sxf = decW - 1.001f;
+            int sx0 = static_cast<int>(sxf);
+            int sx1 = min(sx0 + 1, decW - 1);
+            float fx = sxf - sx0;
+            const uint8_t* p00 = row0 + sx0 * 3;
+            const uint8_t* p10 = row0 + sx1 * 3;
+            const uint8_t* p01 = row1 + sx0 * 3;
+            const uint8_t* p11 = row1 + sx1 * 3;
+            float w00 = (1.0f - fx) * (1.0f - fy);
+            float w10 = fx * (1.0f - fy);
+            float w01 = (1.0f - fx) * fy;
+            float w11 = fx * fy;
+            int d = bayerRow[dx & 3];
+            int ri = static_cast<int>(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 0.5f) + d;
+            int gi = static_cast<int>(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 0.5f) + (d >> 1);
+            int bi = static_cast<int>(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 0.5f) + d;
+            uint8_t r = static_cast<uint8_t>(ri < 0 ? 0 : (ri > 255 ? 255 : ri));
+            uint8_t g = static_cast<uint8_t>(gi < 0 ? 0 : (gi > 255 ? 255 : gi));
+            uint8_t b = static_cast<uint8_t>(bi < 0 ? 0 : (bi > 255 ? 255 : bi));
+            uint16_t c = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
             dstRow[dx] = __builtin_bswap16(c);
         }
     }
@@ -611,39 +673,49 @@ void MediaCacheManager::FetchTypePhotoNow(const String& typeCode, const String& 
 
     if (WiFi.status() != WL_CONNECTED) return;
 
-    HTTPClient http;
-    http.setConnectTimeout(3500);
-    http.setTimeout(5000);
-    String apiUrl = "https://en.wikipedia.org/w/api.php?action=query&titles=" +
-                    UrlEncodeTitle(typeFullName) +
-                    "&prop=pageimages&pithumbsize=420&format=json&redirects=1";
-    if (!http.begin(apiUrl)) {
-        RecordTypePhotoFailure(typeCode, false);
-        return;
-    }
-    http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
-    int code = http.GET();
-    if (code != HTTP_CODE_OK) {
-        http.end();
-        RecordTypePhotoFailure(typeCode, false);
-        return;
-    }
-    String payload = http.getString();
-    http.end();
-
-    JsonDocument doc;
-    if (deserializeJson(doc, payload)) {
-        RecordTypePhotoFailure(typeCode, false);
-        return;
-    }
-
     String thumbUrl;
-    JsonObject pages = doc["query"]["pages"];
-    for (JsonPair kv : pages) {
-        JsonVariant src = kv.value()["thumbnail"]["source"];
-        if (src.is<const char*>()) {
-            thumbUrl = src.as<const char*>();
-            if (!thumbUrl.isEmpty()) break;
+    {
+        auto queryWiki = [&](const String& apiUrl) {
+            HTTPClient http;
+            http.setConnectTimeout(3500);
+            http.setTimeout(5000);
+            http.setReuse(false);
+            if (!http.begin(apiUrl)) return false;
+            http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
+            int code = http.GET();
+            if (code != HTTP_CODE_OK) {
+                http.end();
+                return false;
+            }
+            String payload = http.getString();
+            http.end();
+
+            JsonDocument doc;
+            if (deserializeJson(doc, payload)) return false;
+
+            JsonObject pages = doc["query"]["pages"];
+            for (JsonPair kv : pages) {
+                JsonVariant src = kv.value()["thumbnail"]["source"];
+                if (src.is<const char*>()) {
+                    thumbUrl = src.as<const char*>();
+                    if (!thumbUrl.isEmpty()) break;
+                }
+            }
+            return true;
+        };
+
+        const String encoded = UrlEncodeTitle(typeFullName);
+        if (!queryWiki("https://en.wikipedia.org/w/api.php?action=query&titles=" +
+                       encoded + "&prop=pageimages&pithumbsize=600&format=json&redirects=1")) {
+            RecordTypePhotoFailure(typeCode, false);
+            return;
+        }
+
+        // If exact title missed (e.g. adsbdb/adsb.lol typeDesc like "PIPER PA-28-161 Warrior II"),
+        // fall back to Wikipedia search unless typeFullName is a synthetic placeholder.
+        if (thumbUrl.isEmpty() && typeFullName.indexOf('(') < 0 && !typeFullName.startsWith("Aircraft ")) {
+            queryWiki("https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=" +
+                      encoded + "&gsrlimit=1&prop=pageimages&pithumbsize=600&format=json");
         }
     }
 
@@ -721,16 +793,23 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
     bool adReachable = false;
 
     auto tryPlanespotters = [&](const String& url) -> bool {
+        if ((long)(millis() - s_planespottersCooldownUntilMs.load()) < 0) return false;
+        const unsigned long elapsed = millis() - s_planespottersLastReqMs.load();
+        if (elapsed < 1500UL) {
+            vTaskDelay(pdMS_TO_TICKS(1500UL - elapsed));
+        }
+        s_planespottersLastReqMs.store(millis());
         psAttempted = true;
         HTTPClient http;
         http.setConnectTimeout(3500);
         http.setTimeout(5000);
+        http.setReuse(false);
         if (!http.begin(url)) return false;
         http.addHeader("User-Agent", "MicroRadar-AvioFrame/2.0 (+https://github.com/shaivure/MicroRadar)");
         http.addHeader("Accept", "application/json");
         int code = http.GET();
         if (code == 429 || code == 403) {
-            s_planespottersCooldownUntilMs.store(millis() + (code == 429 ? 60000UL : 30000UL));
+            s_planespottersCooldownUntilMs.store(millis() + (code == 429 ? 45000UL : 30000UL));
             Serial.printf("[MEDIA] planespotters HTTP %d; cooling down\n", code);
             http.end();
             return false;
@@ -790,19 +869,40 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
         return false;
     };
 
-    // Fallback to airport-data.com (by hex, then by registration)
+    const bool haveTypeFallback = !typeCode.isEmpty() && !typeFullName.isEmpty() && typeFullName != "Type unknown";
+    bool usedTypeFallback = false;
+
     if (thumbUrl.isEmpty()) {
-        if (!tryAirportData("https://airport-data.com/api/ac_thumb.json?m=" + icao24 + "&n=1") && !reg.isEmpty()) {
-            tryAirportData("https://airport-data.com/api/ac_thumb.json?r=" + UrlEncodeTitle(reg) + "&n=1");
+        // Prefer 600px Wikipedia representative type photo over 200px airport-data thumbnails when available
+        if (haveTypeFallback) {
+            FetchTypePhotoNow(typeCode, typeFullName);
+            Lock();
+            auto tIt = typePhotoCache.find(typeCode);
+            usedTypeFallback = (tIt != typePhotoCache.end() && tIt->second.valid && tIt->second.pixels565 != nullptr);
+            Unlock();
+        }
+
+        // For obscure GA/private planes without a Wikipedia type photo, fall back to airport-data.com
+        if (!usedTypeFallback) {
+            if (!tryAirportData("https://airport-data.com/api/ac_thumb.json?m=" + icao24 + "&n=1") && !reg.isEmpty()) {
+                tryAirportData("https://airport-data.com/api/ac_thumb.json?r=" + UrlEncodeTitle(reg) + "&n=1");
+            }
         }
     }
 
     if (thumbUrl.isEmpty()) {
-        const bool allReachable = (!psAttempted || psReachable) && adReachable;
-        RecordPhotoFailure(icao24, allReachable, !reg.isEmpty());
-        Serial.printf("[MEDIA] no exact photo for %s (%s)\n", icao24.c_str(), allReachable ? "none exists" : "api unreachable");
-        if (!typeCode.isEmpty() && !typeFullName.isEmpty() && typeFullName != "Type unknown") {
-            FetchTypePhotoNow(typeCode, typeFullName);
+        if (!psAttempted) {
+            // Planespotters was in cooldown; retry right after cooldown without counting a failure
+            Lock();
+            CachedPhoto& e = photoCache[icao24];
+            e.valid = false;
+            e.retryAtMs = s_planespottersCooldownUntilMs.load() + 500UL;
+            e.lastUsedMs = millis();
+            Unlock();
+        } else {
+            const bool allReachable = psReachable && (usedTypeFallback || adReachable);
+            RecordPhotoFailure(icao24, allReachable, !reg.isEmpty());
+            Serial.printf("[MEDIA] no exact photo for %s (%s)\n", icao24.c_str(), allReachable ? "none exists" : "api unreachable");
         }
         return;
     }
@@ -811,17 +911,21 @@ void MediaCacheManager::FetchAircraftPhotoNow(const String& icao24, const String
     size_t jpgLen = 0;
     if (!DownloadBytesToPsram(thumbUrl, jpgBytes, jpgLen, 300000)) {
         RecordPhotoFailure(icao24, false, !reg.isEmpty());
+        if (haveTypeFallback && !usedTypeFallback) {
+            FetchTypePhotoNow(typeCode, typeFullName);
+        }
         return;
     }
 
     EnsurePsramHeadroom(1200000);
-    uint16_t* buf565 = DecodeAndScalePhoto565(jpgBytes, jpgLen, PHOTO_CACHE_W, PHOTO_CACHE_H);
+    bool tooSmall = false;
+    uint16_t* buf565 = DecodeAndScalePhoto565(jpgBytes, jpgLen, PHOTO_CACHE_W, PHOTO_CACHE_H, usedTypeFallback ? 300 : 0, &tooSmall);
     heap_caps_free(jpgBytes);
 
     if (!buf565) {
-        Serial.printf("[MEDIA] Image decode failed for %s\n", icao24.c_str());
+        if (!tooSmall) Serial.printf("[MEDIA] Image decode failed for %s\n", icao24.c_str());
         RecordPhotoFailure(icao24, false, !reg.isEmpty());
-        if (!typeCode.isEmpty() && !typeFullName.isEmpty() && typeFullName != "Type unknown") {
+        if (haveTypeFallback) {
             FetchTypePhotoNow(typeCode, typeFullName);
         }
         return;
@@ -870,9 +974,9 @@ void MediaCacheManager::FetchCarrierLogoNow(const String& iata)
 
     if (WiFi.status() != WL_CONNECTED) return;
 
-    // Source chain: Aviasales CDN first, Kiwi as fallback
+    // Source chain: Aviasales CDN (exact 160x64 server-AA) first, Kiwi as fallback
     const String urls[] = {
-        "https://pics.avs.io/320/128/" + iata + ".png",
+        "https://pics.avs.io/160/64/" + iata + ".png",
         "https://images.kiwi.com/airlines/128x128/" + iata + ".png",
     };
 
@@ -881,47 +985,74 @@ void MediaCacheManager::FetchCarrierLogoNow(const String& iata)
         size_t pngLen = 0;
         if (!DownloadBytesToPsram(url, pngBytes, pngLen, 90000)) continue;
 
-        int srcW = 0, srcH = 0;
-        if (!GetPngDimensions(pngBytes, pngLen, srcW, srcH)) {
-            Serial.printf("[MEDIA] %s is not a PNG\n", url.c_str());
-            heap_caps_free(pngBytes);
-            continue;
-        }
-
-        LGFX_Sprite decodeSpr;
-        decodeSpr.setColorDepth(16);
-        decodeSpr.setPsram(true);
-        if (!decodeSpr.createSprite(LOGO_CACHE_W, LOGO_CACHE_H)) {
-            heap_caps_free(pngBytes);
-            continue;
-        }
-
-        // Clean light plate so dark and coloured logos are legible on every theme
-        decodeSpr.fillScreen(lgfx::color888(248, 248, 250));
-        float fitScale = min((float)(LOGO_CACHE_W - 12) / srcW, (float)(LOGO_CACHE_H - 8) / srcH);
-        bool decoded = decodeSpr.drawPng(
-            pngBytes, pngLen,
-            0, 0,
-            LOGO_CACHE_W, LOGO_CACHE_H,
-            0, 0,
-            fitScale, fitScale,
-            datum_t::middle_center);
+        int srcW = 0, srcH = 0, comp = 0;
+        uint8_t* rgba = stbi_load_from_memory(pngBytes, static_cast<int>(pngLen), &srcW, &srcH, &comp, 4);
         heap_caps_free(pngBytes);
 
-        if (!decoded) {
+        if (!rgba || srcW <= 0 || srcH <= 0) {
+            if (rgba) stbi_image_free(rgba);
             Serial.printf("[MEDIA] PNG decode failed for %s\n", url.c_str());
-            decodeSpr.deleteSprite();
             continue;
         }
 
         const size_t pixelBytes = LOGO_CACHE_W * LOGO_CACHE_H * sizeof(uint16_t);
         uint16_t* buf565 = static_cast<uint16_t*>(heap_caps_malloc(pixelBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!buf565) {
-            decodeSpr.deleteSprite();
+            stbi_image_free(rgba);
             continue;
         }
-        memcpy(buf565, decodeSpr.getBuffer(), pixelBytes);
-        decodeSpr.deleteSprite();
+
+        // Area-box downsample RGBA onto clean light plate (#F8F8FA) so thin strokes stay crisp
+        const int padX = 6, padY = 4;
+        const int boxW = LOGO_CACHE_W - padX * 2;
+        const int boxH = LOGO_CACHE_H - padY * 2;
+        const float scale = min((float)boxW / srcW, (float)boxH / srcH);
+        const float drawW = srcW * scale;
+        const float drawH = srcH * scale;
+        const float offX = (LOGO_CACHE_W - drawW) * 0.5f;
+        const float offY = (LOGO_CACHE_H - drawH) * 0.5f;
+        const uint16_t plate565 = __builtin_bswap16(static_cast<uint16_t>(((248 & 0xF8) << 8) | ((248 & 0xFC) << 3) | (250 >> 3)));
+
+        for (int dy = 0; dy < LOGO_CACHE_H; ++dy) {
+            uint16_t* dstRow = buf565 + dy * LOGO_CACHE_W;
+            float sy0f = (dy - offY) / scale;
+            float sy1f = (dy + 1.0f - offY) / scale;
+            if (sy1f <= 0.0f || sy0f >= srcH) {
+                for (int dx = 0; dx < LOGO_CACHE_W; ++dx) dstRow[dx] = plate565;
+                continue;
+            }
+            int sy0 = max(0, static_cast<int>(floorf(sy0f)));
+            int sy1 = min(srcH - 1, static_cast<int>(floorf(sy1f)));
+            for (int dx = 0; dx < LOGO_CACHE_W; ++dx) {
+                float sx0f = (dx - offX) / scale;
+                float sx1f = (dx + 1.0f - offX) / scale;
+                if (sx1f <= 0.0f || sx0f >= srcW) {
+                    dstRow[dx] = plate565;
+                    continue;
+                }
+                int sx0 = max(0, static_cast<int>(floorf(sx0f)));
+                int sx1 = min(srcW - 1, static_cast<int>(floorf(sx1f)));
+                uint32_t accR = 0, accG = 0, accB = 0, count = 0;
+                for (int sy = sy0; sy <= sy1; ++sy) {
+                    const uint8_t* row = rgba + (sy * srcW) * 4;
+                    for (int sx = sx0; sx <= sx1; ++sx) {
+                        const uint8_t* p = row + sx * 4;
+                        uint32_t a = p[3];
+                        uint32_t inv = 255 - a;
+                        accR += (p[0] * a + 248 * inv) / 255;
+                        accG += (p[1] * a + 248 * inv) / 255;
+                        accB += (p[2] * a + 250 * inv) / 255;
+                        count++;
+                    }
+                }
+                uint8_t r = static_cast<uint8_t>(accR / count);
+                uint8_t g = static_cast<uint8_t>(accG / count);
+                uint8_t b = static_cast<uint8_t>(accB / count);
+                uint16_t c = static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+                dstRow[dx] = __builtin_bswap16(c);
+            }
+        }
+        stbi_image_free(rgba);
 
         SaveBinToSd(sdPath, buf565, LOGO_CACHE_W, LOGO_CACHE_H, iata);
 
@@ -974,7 +1105,7 @@ static void BlitCachedPhoto(
     srcSpr.setBuffer(photo.pixels565, MediaCacheManager::PHOTO_CACHE_W, MediaCacheManager::PHOTO_CACHE_H, 16);
 
     const float scale = max((float)innerW / MediaCacheManager::PHOTO_CACHE_W, (float)innerH / MediaCacheManager::PHOTO_CACHE_H);
-    srcSpr.pushRotateZoom(&dst, x + w / 2, y + h / 2, 0.0f, scale, scale);
+    srcSpr.pushRotateZoomWithAA(&dst, x + w / 2, y + h / 2, 0.0f, scale, scale);
 
     if (showAnnotations) {
         const int barH = 20;
@@ -1026,6 +1157,7 @@ void MediaCacheManager::DrawAircraftVisual(
     RequestAircraftPhoto(key, reg, NetWorker::PRIO_VISIBLE, typeInfo.code, typeInfo.fullName);
 
     bool drewPhoto = false;
+    bool needTypePrefetch = false;
     Lock();
     auto it = photoCache.find(key);
     if (mediaEnabled && it != photoCache.end() && it->second.valid && it->second.pixels565) {
@@ -1040,9 +1172,14 @@ void MediaCacheManager::DrawAircraftVisual(
             tIt->second.lastUsedMs = millis();
             drewPhoto = true;
             BlitCachedPhoto(dst, x, y, w, h, tIt->second, reg, typeInfo, theme, showAnnotations);
+        } else {
+            needTypePrefetch = true;
         }
     }
     Unlock();
+    if (needTypePrefetch && !typeInfo.fullName.isEmpty() && typeInfo.fullName != "Type unknown") {
+        RequestTypePhoto(typeInfo.code, typeInfo.fullName, NetWorker::PRIO_VISIBLE);
+    }
     if (drewPhoto) return;
 
     // Instant vector silhouette fallback while loading / when no photo exists
@@ -1079,7 +1216,7 @@ void MediaCacheManager::DrawCarrierBadge(
             srcSpr.setBuffer(it->second.pixels565, LOGO_CACHE_W, LOGO_CACHE_H, 16);
 
             const float scale = min((float)(w - 4) / LOGO_CACHE_W, (float)(h - 4) / LOGO_CACHE_H);
-            srcSpr.pushRotateZoom(&dst, x + w / 2, y + h / 2, 0.0f, scale, scale);
+            srcSpr.pushRotateZoomWithAA(&dst, x + w / 2, y + h / 2, 0.0f, scale, scale);
 
             dst.clearClipRect();
             dst.drawRoundRect(x, y, w, h, 5, theme.borderSecondary);

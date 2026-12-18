@@ -42,8 +42,8 @@ public:
     };
 
 private:
-    static constexpr size_t MAX_CACHED_PHOTOS = 6;
-    static constexpr size_t MAX_CACHED_TYPE_PHOTOS = 6;
+    static constexpr size_t MAX_CACHED_PHOTOS = 14;
+    static constexpr size_t MAX_CACHED_TYPE_PHOTOS = 10;
     static constexpr size_t MAX_CACHED_LOGOS  = 20;
     static constexpr uint8_t MAX_TRIES = 3;
 
